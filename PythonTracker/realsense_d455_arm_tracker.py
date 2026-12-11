@@ -164,10 +164,11 @@ def start_and_verify_first_frame(pipeline: rs.pipeline):
 
 class KinematicArmState:
     """
-    v6.0 Rigid-Link Forward Kinematics + 1D Torso-Depth Kalman Sensor Fusion.
-    Decouples torso depth estimation (slow 1D Kalman Filter on an 11x11 shoulder patch)
-    from rigid-link arm rotations (smooth unit bone vectors reconstructed via fixed-length
-    forward kinematics BEFORE velocity updates, preventing bone-clamp limit cycles).
+    v7.0 Metric Stereo-Depth Hand/Wrist Fusion + Torso Kalman Sensor Fusion.
+    Reconstructs the true metric 3D wrist position from aligned D455C foreground
+    stereo depth (Huber-gated against its own Kalman state, avoiding MediaPipe
+    monocular Z bias and rigid-link reach clamping), while adapting physical
+    limb lengths continuously.
     """
     BASE_UPPER_LEN = 0.28
     BASE_FORE_LEN = 0.25
@@ -182,17 +183,23 @@ class KinematicArmState:
         self.torso_z_q = 0.0002
         self.torso_z_r = 0.015
 
-        # 1D Kalman state for continuous metric arm scale (eliminates manual scale calibration)
+        # Dedicated 1D Kalman state for true Stereo Wrist depth (meters)
+        self.wrist_z_est = None
+        self.wrist_z_var = 0.04
+        self.wrist_z_q = 0.0025
+        self.wrist_z_r = 0.008
+
+        # Adaptive metric limb lengths (meters)
+        self.est_upper_len = self.BASE_UPPER_LEN
+        self.est_fore_len = self.BASE_FORE_LEN
         self.est_arm_scale = 1.0
-        self.arm_scale_var = 0.04
-        self.arm_scale_q = 0.00005
-        self.arm_scale_r = 0.02
 
-        # Smoothed relative depth deltas for Elbow (0) and Wrist (1)
-        self.rel_z_smooth = [0.0, 0.0]
+        # Smoothed relative depth delta for Elbow only
+        self.rel_elbow_z_smooth = 0.0
 
-        # Low-bandwidth 3D state for Shoulder in camera space
+        # Low-bandwidth 3D state for Shoulder & responsive metric Wrist in camera space
         self.shoulder_cam_pos = None
+        self.wrist_cam_pos = None
 
         # Unit bone direction vectors & kinematic state
         self.prev_u_upper = None
@@ -211,6 +218,37 @@ class KinematicArmState:
         if valid.size < 3:
             return 0.0
         return float(np.percentile(valid, 35)) * depth_scale
+
+    @staticmethod
+    def sample_foreground_depth(
+        depth_image_raw: np.ndarray,
+        depth_scale: float,
+        pixel_list,
+        max_valid_z: float,
+        patch_radius: int = 4,
+    ) -> float:
+        h, w = depth_image_raw.shape
+        z_max = min(MAX_DEPTH_M, float(max_valid_z))
+        if z_max <= MIN_DEPTH_M + 0.05:
+            z_max = MAX_DEPTH_M
+        min_raw = int(MIN_DEPTH_M / depth_scale)
+        max_raw = int(z_max / depth_scale)
+
+        samples = []
+        for u, v in pixel_list:
+            u0, u1 = max(0, u - patch_radius), min(w, u + patch_radius + 1)
+            v0, v1 = max(0, v - patch_radius), min(h, v + patch_radius + 1)
+            patch = depth_image_raw[v0:v1, u0:u1]
+            valid = patch[(patch > min_raw) & (patch < max_raw)]
+            if valid.size > 0:
+                samples.append(valid)
+
+        if not samples:
+            return 0.0
+        merged = np.concatenate(samples)
+        if merged.size < 4:
+            return 0.0
+        return float(np.percentile(merged, 30)) * depth_scale
 
     @staticmethod
     def _normalize_vec(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
@@ -261,57 +299,126 @@ class KinematicArmState:
                 s_diff = s_diff * (max_s_step / s_dist)
             self.shoulder_cam_pos = self.shoulder_cam_pos + 0.25 * s_diff
 
-        # 2. Elbow (k=1) & Wrist (k=2) Direction Estimation with Gentle Huber Depth Innovation
         s_mp = world_lms[self.indices[0]]
-        raw_joint_pos = [self.shoulder_cam_pos]
-        depth_valid_flags = [MIN_DEPTH_M <= d_shoulder <= MAX_DEPTH_M, False, False]
+        w_mp = world_lms[self.indices[2]]
+        mp_wrist_rel_vec = np.array([w_mp.x - s_mp.x, w_mp.y - s_mp.y, w_mp.z - s_mp.z], dtype=np.float32)
+        mp_wrist_rel_z = float(mp_wrist_rel_vec[2])
 
-        for k in (1, 2):
-            idx = self.indices[k]
-            u_k, v_k = px_coords[k]
-            lm_w = world_lms[idx]
-            mp_rel_vec = np.array([lm_w.x - s_mp.x, lm_w.y - s_mp.y, lm_w.z - s_mp.z], dtype=np.float32)
-            mp_rel_z = float(mp_rel_vec[2])
+        # 2. Dedicated 1D Kalman Filter on True Metric Stereo Wrist Depth
+        u_w, v_w = px_coords[2]
+        u_i, v_i = px_coords[3]
+        u_p, v_p = px_coords[4]
+        u_palm = int((u_w + u_i + u_p) / 3.0)
+        v_palm = int((v_w + v_i + v_p) / 3.0)
 
-            d_m = self.sample_depth(depth_image_raw, depth_scale, u_k, v_k, patch_radius=3)
-            expected_abs_z = self.torso_z_est + mp_rel_z
+        d_wrist = self.sample_foreground_depth(
+            depth_image_raw,
+            depth_scale,
+            [(u_w, v_w), (u_palm, v_palm)],
+            max_valid_z=self.torso_z_est + 0.35,
+            patch_radius=4,
+        )
 
-            if MIN_DEPTH_M <= d_m <= MAX_DEPTH_M and abs(d_m - expected_abs_z) < 0.18:
-                # Gentle Huber-bounded innovation (max +-0.20 weight) into smoothed relative depth state
-                d_rel_meas = d_m - self.torso_z_est
-                innov_rel = float(np.clip(d_rel_meas - mp_rel_z, -0.06, 0.06))
-                target_rel_z = mp_rel_z + 0.20 * innov_rel
-                self.rel_z_smooth[k - 1] = 0.20 * target_rel_z + 0.80 * self.rel_z_smooth[k - 1]
-                depth_valid_flags[k] = True
-            else:
-                self.rel_z_smooth[k - 1] = 0.20 * mp_rel_z + 0.80 * self.rel_z_smooth[k - 1]
+        if self.wrist_z_est is None:
+            self.wrist_z_est = max(MIN_DEPTH_M, self.torso_z_est + mp_wrist_rel_z)
 
-            fused_abs_z = max(MIN_DEPTH_M, self.torso_z_est + self.rel_z_smooth[k - 1])
-            cam_deproj = np.array(
-                rs.rs2_deproject_pixel_to_point(intrinsics, [float(u_k), float(v_k)], float(fused_abs_z)),
+        self.wrist_z_var += self.wrist_z_q
+        wrist_depth_valid = False
+        if MIN_DEPTH_M <= d_wrist <= MAX_DEPTH_M:
+            cand_wrist = np.array(
+                rs.rs2_deproject_pixel_to_point(intrinsics, [float(u_w), float(v_w)], float(d_wrist)),
                 dtype=np.float32,
             )
-            cam_rel_vec = cam_deproj - self.shoulder_cam_pos
-            # Blend 50% optical camera ray vector + 50% MediaPipe relative world vector
-            blended_rel_vec = 0.50 * cam_rel_vec + 0.50 * mp_rel_vec
-            raw_joint_pos.append(self.shoulder_cam_pos + blended_rel_vec)
+            if float(np.linalg.norm(cand_wrist - self.shoulder_cam_pos)) < 0.85:
+                innov_w = float(np.clip(d_wrist - self.wrist_z_est, -0.12, 0.12))
+                vis_w_safe = max(vis_list[2], 0.25)
+                r_adapt_w = self.wrist_z_r / (vis_w_safe ** 2)
+                k_w = self.wrist_z_var / (self.wrist_z_var + r_adapt_w)
+                self.wrist_z_est += k_w * innov_w
+                self.wrist_z_var *= (1.0 - k_w)
+                wrist_depth_valid = True
 
-        raw_upper_vec = raw_joint_pos[1] - raw_joint_pos[0]
-        raw_fore_vec = raw_joint_pos[2] - raw_joint_pos[1]
+        if not wrist_depth_valid:
+            mp_abs_z = max(MIN_DEPTH_M, self.torso_z_est + mp_wrist_rel_z)
+            self.wrist_z_est = 0.85 * self.wrist_z_est + 0.15 * mp_abs_z
+
+        self.wrist_z_est = float(np.clip(self.wrist_z_est, MIN_DEPTH_M, MAX_DEPTH_M))
+        stereo_wrist = np.array(
+            rs.rs2_deproject_pixel_to_point(intrinsics, [float(u_w), float(v_w)], float(self.wrist_z_est)),
+            dtype=np.float32,
+        )
+        mp_wrist_world = self.shoulder_cam_pos + mp_wrist_rel_vec
+        if wrist_depth_valid:
+            fused_wrist = 0.85 * stereo_wrist + 0.15 * mp_wrist_world
+        else:
+            fused_wrist = 0.55 * stereo_wrist + 0.45 * mp_wrist_world
+
+        # Guard reach bounds around shoulder without clamping to arbitrary fixed arm length
+        sw_vec = fused_wrist - self.shoulder_cam_pos
+        sw_dist = float(np.linalg.norm(sw_vec))
+        if sw_dist > 0.78 and sw_dist > 1e-5:
+            fused_wrist = self.shoulder_cam_pos + sw_vec * (0.78 / sw_dist)
+        elif 1e-5 < sw_dist < 0.10:
+            fused_wrist = self.shoulder_cam_pos + sw_vec * (0.10 / sw_dist)
+
+        if self.wrist_cam_pos is None:
+            self.wrist_cam_pos = fused_wrist.copy()
+        else:
+            w_diff = fused_wrist - self.wrist_cam_pos
+            w_dist = float(np.linalg.norm(w_diff))
+            max_w_step = MAX_WRIST_SPEED_MPS * dt
+            if w_dist > max_w_step and w_dist > 1e-5:
+                w_diff = w_diff * (max_w_step / w_dist)
+            alpha_w = float(np.clip(0.78 * max(vis_list[2], 0.35), 0.25, 0.85))
+            self.wrist_cam_pos = self.wrist_cam_pos + alpha_w * w_diff
+
+        # 3. Elbow Depth & Direction Estimation + Adaptive Metric Limb Lengths
+        e_mp = world_lms[self.indices[1]]
+        mp_elbow_rel_vec = np.array([e_mp.x - s_mp.x, e_mp.y - s_mp.y, e_mp.z - s_mp.z], dtype=np.float32)
+        mp_elbow_rel_z = float(mp_elbow_rel_vec[2])
+        u_e, v_e = px_coords[1]
+        d_elbow = self.sample_foreground_depth(
+            depth_image_raw,
+            depth_scale,
+            [(u_e, v_e)],
+            max_valid_z=self.torso_z_est + 0.35,
+            patch_radius=3,
+        )
+        elbow_depth_valid = False
+        if MIN_DEPTH_M <= d_elbow <= MAX_DEPTH_M and abs(d_elbow - (self.torso_z_est + mp_elbow_rel_z)) < 0.22:
+            d_rel_e = d_elbow - self.torso_z_est
+            innov_e = float(np.clip(d_rel_e - self.rel_elbow_z_smooth, -0.10, 0.10))
+            self.rel_elbow_z_smooth += 0.35 * innov_e
+            elbow_depth_valid = True
+        else:
+            self.rel_elbow_z_smooth = 0.30 * mp_elbow_rel_z + 0.70 * self.rel_elbow_z_smooth
+
+        fused_elbow_z = max(MIN_DEPTH_M, self.torso_z_est + self.rel_elbow_z_smooth)
+        cam_elbow_deproj = np.array(
+            rs.rs2_deproject_pixel_to_point(intrinsics, [float(u_e), float(v_e)], float(fused_elbow_z)),
+            dtype=np.float32,
+        )
+        raw_elbow_pos = (
+            0.70 * cam_elbow_deproj + 0.30 * (self.shoulder_cam_pos + mp_elbow_rel_vec)
+            if elbow_depth_valid
+            else 0.45 * cam_elbow_deproj + 0.55 * (self.shoulder_cam_pos + mp_elbow_rel_vec)
+        )
+
+        raw_upper_vec = raw_elbow_pos - self.shoulder_cam_pos
+        raw_fore_vec = self.wrist_cam_pos - raw_elbow_pos
         raw_upper_len = float(np.linalg.norm(raw_upper_vec))
         raw_fore_len = float(np.linalg.norm(raw_fore_vec))
 
-        # 3. Slow Kalman Estimate of Metric Arm Scale when visibility is high (> 0.65)
-        self.arm_scale_var += self.arm_scale_q
+        # Slowly adapt individual physical segment lengths when high-visibility stereo depth is present
         min_vis = min(vis_list[0], vis_list[1], vis_list[2])
-        if min_vis > 0.65 and 0.30 < (raw_upper_len + raw_fore_len) < 0.90:
-            meas_scale = (raw_upper_len + raw_fore_len) / (self.BASE_UPPER_LEN + self.BASE_FORE_LEN)
-            meas_scale = float(np.clip(meas_scale, 0.72, 1.35))
-            k_s = self.arm_scale_var / (self.arm_scale_var + self.arm_scale_r)
-            self.est_arm_scale += k_s * (meas_scale - self.est_arm_scale)
-            self.arm_scale_var *= (1.0 - k_s)
+        if min_vis > 0.65 and wrist_depth_valid and elbow_depth_valid:
+            if 0.18 <= raw_upper_len <= 0.42:
+                self.est_upper_len = 0.96 * self.est_upper_len + 0.04 * float(np.clip(raw_upper_len, 0.22, 0.38))
+            if 0.16 <= raw_fore_len <= 0.38:
+                self.est_fore_len = 0.96 * self.est_fore_len + 0.04 * float(np.clip(raw_fore_len, 0.20, 0.34))
+            self.est_arm_scale = (self.est_upper_len + self.est_fore_len) / (self.BASE_UPPER_LEN + self.BASE_FORE_LEN)
 
-        # 4. Extract Unit Bone Direction Vectors & Reconstruct via Rigid-Link Forward Kinematics
+        # 4. Reconstruct Shoulder (torso FK), Wrist (true metric 3D!), and consistent Elbow
         default_upper = np.array([0.15 if self.is_right else -0.15, -0.85, 0.40], dtype=np.float32)
         default_upper = self._normalize_vec(default_upper, np.array([0.0, -1.0, 0.0], dtype=np.float32))
         default_fore = np.array([0.0, -0.25, 0.95], dtype=np.float32)
@@ -329,16 +436,35 @@ class KinematicArmState:
             self.prev_u_upper = self._normalize_vec((1.0 - 0.68 * vis_u) * self.prev_u_upper + (0.68 * vis_u) * u_upper, u_upper)
             self.prev_u_fore = self._normalize_vec((1.0 - 0.72 * vis_f) * self.prev_u_fore + (0.72 * vis_f) * u_fore, u_fore)
 
-        len_upper = self.BASE_UPPER_LEN * self.est_arm_scale
-        len_fore = self.BASE_FORE_LEN * self.est_arm_scale
-
-        # Strictly rigid-link forward kinematics BEFORE updating velocity states (zero limit-cycle chatter!)
         fk_shoulder = self.shoulder_cam_pos
-        fk_elbow = fk_shoulder + self.prev_u_upper * len_upper
-        fk_wrist = fk_elbow + self.prev_u_fore * len_fore
+        fk_wrist = self.wrist_cam_pos
 
-        # Index (k=3) and Pinky (k=4) from MediaPipe relative wrist offsets anchored to fk_wrist
-        w_mp = world_lms[self.indices[2]]
+        # Keep fk_elbow consistent with shoulder & true metric fk_wrist using law-of-cosines triangle
+        sw_final = fk_wrist - fk_shoulder
+        d_sw = float(np.linalg.norm(sw_final))
+        lu = self.est_upper_len
+        lf = self.est_fore_len
+        if d_sw > 1e-4:
+            d_hat = sw_final / d_sw
+            perp = self.prev_u_upper - float(np.dot(self.prev_u_upper, d_hat)) * d_hat
+            perp_norm = float(np.linalg.norm(perp))
+            if perp_norm > 1e-4:
+                perp_hat = perp / perp_norm
+            else:
+                perp_hat = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+
+            if abs(lu - lf) + 0.02 <= d_sw <= (lu + lf - 0.005):
+                cos_a = float(np.clip((lu * lu + d_sw * d_sw - lf * lf) / (2.0 * lu * d_sw), -1.0, 1.0))
+                sin_a = float(np.sqrt(max(0.0, 1.0 - cos_a * cos_a)))
+                fk_elbow = fk_shoulder + d_hat * (lu * cos_a) + perp_hat * (lu * sin_a)
+            elif d_sw >= (lu + lf - 0.005):
+                fk_elbow = fk_shoulder + d_hat * (d_sw * (lu / (lu + lf)))
+            else:
+                fk_elbow = fk_shoulder + self.prev_u_upper * lu
+        else:
+            fk_elbow = fk_shoulder + self.prev_u_upper * lu
+
+        # Index (k=3) and Pinky (k=4) from MediaPipe relative wrist offsets anchored to true fk_wrist
         i_mp = world_lms[self.indices[3]]
         p_mp = world_lms[self.indices[4]]
         fk_index = fk_wrist + np.array([i_mp.x - w_mp.x, i_mp.y - w_mp.y, i_mp.z - w_mp.z], dtype=np.float32)
@@ -353,6 +479,7 @@ class KinematicArmState:
                 self.prev_vel[k] = 0.6 * ((fk_pts[k] - self.prev_pts[k]) / dt) + 0.4 * self.prev_vel[k]
                 self.prev_pts[k] = fk_pts[k]
 
+        depth_valid_flags = [MIN_DEPTH_M <= d_shoulder <= MAX_DEPTH_M, elbow_depth_valid, wrist_depth_valid]
         conf = (vis_list[0] + vis_list[1] + vis_list[2]) / 3.0
         valid_ratio = sum(1.0 for flag in depth_valid_flags if flag) / 3.0
         return [pt.tolist() for pt in self.prev_pts], conf, valid_ratio, px_coords

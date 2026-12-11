@@ -30,20 +30,27 @@ namespace PsychophysicsVR.Tracking
 
     public struct TrajectoryCalibSample
     {
+        public int StopIndex;
         public float Timestamp;
         public Vector3 HeadPos;
         public Quaternion HeadYawRot;
 
         public bool HasRight;
         public Vector3 RightCamRelWrist;
+        public Vector3 RightCamPalmPos;
         public Vector3 RightCtrlWorldPos;
+        public Vector3 RightCtrlTrackingPos;
         public Quaternion RightCtrlWorldRot;
+        public bool RightCtrlLive6DOF;
         public float RightConfidence;
 
         public bool HasLeft;
         public Vector3 LeftCamRelWrist;
+        public Vector3 LeftCamPalmPos;
         public Vector3 LeftCtrlWorldPos;
+        public Vector3 LeftCtrlTrackingPos;
         public Quaternion LeftCtrlWorldRot;
+        public bool LeftCtrlLive6DOF;
         public float LeftConfidence;
     }
 
@@ -418,6 +425,8 @@ namespace PsychophysicsVR.Tracking
                 return;
             }
 
+            receiver.useExtrinsicCameraRegistration = false;
+
             bool useLeft = (activeArmMode == ActiveArmMode.LeftArmOnly);
             Vector3 localReach = useLeft ? receiver.LocalLeftShoulderToWrist : receiver.LocalShoulderToWrist;
             if (localReach.y > 0.08f && new Vector2(localReach.x, localReach.z).magnitude < 0.25f)
@@ -482,6 +491,8 @@ namespace PsychophysicsVR.Tracking
                 CalibrationStatusMessage = "Cannot match VR controller: waiting for D455C camera stream!";
                 return;
             }
+
+            receiver.useExtrinsicCameraRegistration = false;
 
             UpdateShoulderAnchorsFromHeadset();
 
@@ -605,6 +616,19 @@ namespace PsychophysicsVR.Tracking
             PlayerPrefs.SetFloat(PrefPrefix + "LeftShoulderX", leftShoulderIndependentOffset.x);
             PlayerPrefs.SetFloat(PrefPrefix + "LeftShoulderY", leftShoulderIndependentOffset.y);
             PlayerPrefs.SetFloat(PrefPrefix + "LeftShoulderZ", leftShoulderIndependentOffset.z);
+            PlayerPrefs.SetFloat(PrefPrefix + "UpperArmLen", prototypeUpperArmLength);
+            PlayerPrefs.SetFloat(PrefPrefix + "ForearmLen", prototypeForearmLength);
+
+            PlayerPrefs.SetInt(PrefPrefix + "UseExtrinsic", receiver.useExtrinsicCameraRegistration ? 1 : 0);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtRotX", receiver.extrinsicCamToTrackingRot.x);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtRotY", receiver.extrinsicCamToTrackingRot.y);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtRotZ", receiver.extrinsicCamToTrackingRot.z);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtRotW", receiver.extrinsicCamToTrackingRot.w);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtPosX", receiver.extrinsicCamToTrackingPos.x);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtPosY", receiver.extrinsicCamToTrackingPos.y);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtPosZ", receiver.extrinsicCamToTrackingPos.z);
+            PlayerPrefs.SetFloat(PrefPrefix + "ExtScale", receiver.extrinsicCamScale);
+
             PlayerPrefs.SetFloat(PrefPrefix + "PdFreqHz", pdNaturalFrequencyHz);
             PlayerPrefs.SetFloat(PrefPrefix + "KfVelNoise", receiver.kalmanProcessNoiseVel);
             PlayerPrefs.SetFloat(PrefPrefix + "HudScale", hudScale);
@@ -643,6 +667,27 @@ namespace PsychophysicsVR.Tracking
                 PlayerPrefs.GetFloat(PrefPrefix + "LeftShoulderY", leftShoulderIndependentOffset.y),
                 PlayerPrefs.GetFloat(PrefPrefix + "LeftShoulderZ", leftShoulderIndependentOffset.z)
             );
+            prototypeUpperArmLength = PlayerPrefs.GetFloat(PrefPrefix + "UpperArmLen", prototypeUpperArmLength);
+            prototypeForearmLength = PlayerPrefs.GetFloat(PrefPrefix + "ForearmLen", prototypeForearmLength);
+            receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
+
+            if (PlayerPrefs.GetInt(PrefPrefix + "UseExtrinsic", 0) == 1)
+            {
+                Quaternion qExt = new Quaternion(
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtRotX", 0f),
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtRotY", 0f),
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtRotZ", 0f),
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtRotW", 1f)
+                );
+                Vector3 pExt = new Vector3(
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtPosX", 0f),
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtPosY", 0f),
+                    PlayerPrefs.GetFloat(PrefPrefix + "ExtPosZ", 0f)
+                );
+                float sExt = PlayerPrefs.GetFloat(PrefPrefix + "ExtScale", 1.0f);
+                receiver.ApplyExtrinsicCalibration(qExt, pExt, sExt);
+            }
+
             pdNaturalFrequencyHz = PlayerPrefs.GetFloat(PrefPrefix + "PdFreqHz", pdNaturalFrequencyHz);
             receiver.kalmanProcessNoiseVel = PlayerPrefs.GetFloat(PrefPrefix + "KfVelNoise", receiver.kalmanProcessNoiseVel);
             hudScale = PlayerPrefs.GetFloat(PrefPrefix + "HudScale", hudScale);
@@ -670,12 +715,19 @@ namespace PsychophysicsVR.Tracking
             hasIndependentLeftShoulder = false;
             leftShoulderIndependentOffset = new Vector3(-0.18f, -0.15f, 0.00f);
             pdNaturalFrequencyHz = 4.8f;
+            prototypeUpperArmLength = 0.28f;
+            prototypeForearmLength = 0.25f;
             movementGain = 1.0f;
             elbowFlexionOffsetDeg = 0f;
             artificialDelayMs = 0f;
             pseudoHapticDrag = 0f;
             if (receiver != null)
             {
+                receiver.useExtrinsicCameraRegistration = false;
+                receiver.extrinsicCamToTrackingRot = Quaternion.identity;
+                receiver.extrinsicCamToTrackingPos = Vector3.zero;
+                receiver.extrinsicCamScale = 1.0f;
+                receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
                 receiver.armScale = 1.0f;
                 receiver.cameraYawOffsetDeg = 0f;
                 receiver.cameraPitchOffsetDeg = 0f;
@@ -690,307 +742,85 @@ namespace PsychophysicsVR.Tracking
         }
 
         /// <summary>
-        /// v6.2 Multi-Point Lag-Compensated 3D Trajectory Solver (Procrustes + Polar Decomposition):
-        ///   Solves for:
-        ///     1. Temporal pipeline lag (0..4 frames) via rotation-invariant speed profile correlation.
-        ///     2. Full 3D Camera Orientation (Yaw, Pitch, Roll) + isotropic 3D Workspace Scale.
-        ///     3. Independent Right and Left 3D Shoulder Socket Offsets relative to Pimax Head Yaw.
-        ///     4. Averaged 6-DOF IMU Wrist Orientation Offset.
+        /// v7.0 Closed-Form Horn (1987) + Umeyama (1991) Sim(3) IRLS Extrinsic Camera Registration:
+        ///   Solves global 3D rigid/similarity transformation p_vr = t + s * (R * p_cam) directly from
+        ///   D455C Unity-LH Camera Space into OpenXR Tracking Space (Camera Offset) using Weiszfeld
+        ///   geometric medians across 5 non-coplanar stops of anatomical Palm Center &amp; 6-DOF Ctrl Pos.
+        ///   Headset rotation and head movement no longer swing or bias camera calibration!
         /// </summary>
         public void SolveGuidedTrajectoryCalibration(List<TrajectoryCalibSample> samples)
         {
-            if (receiver == null || samples == null || samples.Count < 25)
+            if (receiver == null || samples == null || samples.Count < 8)
             {
-                CalibrationStatusMessage = "Guided calibration cancelled: too few samples collected.";
+                CalibrationStatusMessage = "Extrinsic calibration cancelled: too few valid samples.";
                 return;
             }
 
-            // 1. Estimate temporal pipeline lag ONLY if samples contain continuous dynamic motion.
-            //    For stationary 4-Stop Move & Hold samples (near-zero velocities), keep bestLag = 0!
-            int bestLag = 0;
-            float bestCorr = -1f;
-            int n = samples.Count;
-            float totalContinuousCtrlMotionSq = 0f;
-            for (int i = 0; i < n - 1; i++)
+            const int MaxStops = 5;
+            List<Vector3> camStops = new List<Vector3>(10);
+            List<Vector3> vrStops = new List<Vector3>(10);
+            List<float> stopWeights = new List<float>(10);
+
+            CollectStopMedians(samples, isRight: true, MaxStops, camStops, vrStops, stopWeights);
+            CollectStopMedians(samples, isRight: false, MaxStops, camStops, vrStops, stopWeights);
+
+            if (camStops.Count < 4)
             {
-                float dtGap = samples[i + 1].Timestamp - samples[i].Timestamp;
-                if (dtGap > 0f && dtGap < 0.10f && samples[i].HasRight && samples[i + 1].HasRight)
-                {
-                    float d = (samples[i + 1].RightCtrlWorldPos - samples[i].RightCtrlWorldPos).magnitude;
-                    if (d < 0.06f) totalContinuousCtrlMotionSq += d * d;
-                }
-                if (dtGap > 0f && dtGap < 0.10f && samples[i].HasLeft && samples[i + 1].HasLeft)
-                {
-                    float d = (samples[i + 1].LeftCtrlWorldPos - samples[i].LeftCtrlWorldPos).magnitude;
-                    if (d < 0.06f) totalContinuousCtrlMotionSq += d * d;
-                }
-            }
-
-            if (totalContinuousCtrlMotionSq > 0.08f)
-            {
-                for (int lag = 0; lag <= 4; lag++)
-                {
-                    float dot = 0f, normCtrl = 0f, normCam = 0f;
-                    for (int i = 0; i < n - 1 - lag; i++)
-                    {
-                        if ((samples[i + 1].Timestamp - samples[i].Timestamp) > 0.10f) continue;
-                        if (samples[i].HasRight && samples[i + 1].HasRight && samples[i + lag].HasRight && samples[i + 1 + lag].HasRight)
-                        {
-                            float vc = (samples[i + 1].RightCtrlWorldPos - samples[i].RightCtrlWorldPos).magnitude;
-                            float vm = (samples[i + 1 + lag].RightCamRelWrist - samples[i + lag].RightCamRelWrist).magnitude;
-                            if (vc < 0.06f)
-                            {
-                                dot += vc * vm;
-                                normCtrl += vc * vc;
-                                normCam += vm * vm;
-                            }
-                        }
-                        if (samples[i].HasLeft && samples[i + 1].HasLeft && samples[i + lag].HasLeft && samples[i + 1 + lag].HasLeft)
-                        {
-                            float vc = (samples[i + 1].LeftCtrlWorldPos - samples[i].LeftCtrlWorldPos).magnitude;
-                            float vm = (samples[i + 1 + lag].LeftCamRelWrist - samples[i + lag].LeftCamRelWrist).magnitude;
-                            if (vc < 0.06f)
-                            {
-                                dot += vc * vm;
-                                normCtrl += vc * vc;
-                                normCam += vm * vm;
-                            }
-                        }
-                    }
-                    if (normCtrl > 1e-5f && normCam > 1e-5f)
-                    {
-                        float corr = dot / Mathf.Sqrt(normCtrl * normCam);
-                        if (corr > bestCorr)
-                        {
-                            bestCorr = corr;
-                            bestLag = lag;
-                        }
-                    }
-                }
-            }
-
-            Quaternion baseRot = receiver.cameraOrientationReference != null
-                ? receiver.cameraOrientationReference.rotation
-                : Quaternion.identity;
-
-            // 2. Collect time-aligned sample pairs weighted inversely by speed (waypoints anchor the geometry)
-            List<Vector3> rCamPts = new List<Vector3>(n);
-            List<Vector3> rWorldPts = new List<Vector3>(n);
-            List<float> rWeights = new List<float>(n);
-
-            List<Vector3> lCamPts = new List<Vector3>(n);
-            List<Vector3> lWorldPts = new List<Vector3>(n);
-            List<float> lWeights = new List<float>(n);
-
-            Vector3 rMeanCam = Vector3.zero, rMeanWorld = Vector3.zero;
-            float rWeightSum = 0f;
-            Vector3 lMeanCam = Vector3.zero, lMeanWorld = Vector3.zero;
-            float lWeightSum = 0f;
-
-            for (int i = 0; i < n - bestLag; i++)
-            {
-                TrajectoryCalibSample ctrlSample = samples[i];
-                TrajectoryCalibSample camSample = samples[i + bestLag];
-                float dtStep = (i > 0) ? Mathf.Max(0.005f, ctrlSample.Timestamp - samples[i - 1].Timestamp) : 0.016f;
-
-                if (ctrlSample.HasRight && camSample.HasRight && camSample.RightConfidence > 0.35f)
-                {
-                    float speed = (i > 0 && samples[i - 1].HasRight)
-                        ? (ctrlSample.RightCtrlWorldPos - samples[i - 1].RightCtrlWorldPos).magnitude / dtStep
-                        : 0f;
-                    float w = camSample.RightConfidence / (1.0f + 2.5f * speed * speed);
-
-                    Vector3 u = baseRot * camSample.RightCamRelWrist;
-                    // Subtract approximate head-rotated shoulder anchor to isolate torso-relative wrist movement in room space
-                    Vector3 approxShoulder = ctrlSample.HeadPos + ctrlSample.HeadYawRot * shoulderOffsetFromHead;
-                    Vector3 p = ctrlSample.RightCtrlWorldPos - approxShoulder;
-
-                    rCamPts.Add(u);
-                    rWorldPts.Add(p);
-                    rWeights.Add(w);
-                    rMeanCam += u * w;
-                    rMeanWorld += p * w;
-                    rWeightSum += w;
-                }
-
-                if (ctrlSample.HasLeft && camSample.HasLeft && camSample.LeftConfidence > 0.35f)
-                {
-                    float speed = (i > 0 && samples[i - 1].HasLeft)
-                        ? (ctrlSample.LeftCtrlWorldPos - samples[i - 1].LeftCtrlWorldPos).magnitude / dtStep
-                        : 0f;
-                    float w = camSample.LeftConfidence / (1.0f + 2.5f * speed * speed);
-
-                    Vector3 u = baseRot * camSample.LeftCamRelWrist;
-                    Vector3 approxLeftOffset = hasIndependentLeftShoulder
-                        ? leftShoulderIndependentOffset
-                        : new Vector3(-shoulderOffsetFromHead.x, shoulderOffsetFromHead.y, shoulderOffsetFromHead.z);
-                    Vector3 approxShoulder = ctrlSample.HeadPos + ctrlSample.HeadYawRot * approxLeftOffset;
-                    Vector3 p = ctrlSample.LeftCtrlWorldPos - approxShoulder;
-
-                    lCamPts.Add(u);
-                    lWorldPts.Add(p);
-                    lWeights.Add(w);
-                    lMeanCam += u * w;
-                    lMeanWorld += p * w;
-                    lWeightSum += w;
-                }
-            }
-
-            if (rWeightSum < 0.1f && lWeightSum < 0.1f)
-            {
-                CalibrationStatusMessage = "Guided calibration failed: no valid overlapping controller + camera pairs.";
+                CalibrationStatusMessage = $"Extrinsic calibration failed: need >= 4 valid 6-DOF stops (got {camStops.Count}).";
+                Debug.LogWarning("[ArmAvatarController] " + CalibrationStatusMessage);
                 return;
             }
 
-            if (rWeightSum > 0.1f) { rMeanCam /= rWeightSum; rMeanWorld /= rWeightSum; }
-            if (lWeightSum > 0.1f) { lMeanCam /= lWeightSum; lMeanWorld /= lWeightSum; }
+            SimilarityRegistrationResult reg = SimilarityRegistrationSolver.SolveHornUmeyamaIRLS(
+                camStops, vrStops, stopWeights, solveScale: true, minScale: 0.75f, maxScale: 1.35f
+            );
 
-            // 3. Solve Optimal Isotropic Scale `s` and 3D Camera Rotation `qCam` (Yaw, Pitch, Roll) via Polar Decomposition
-            float sumU2 = 0f, sumW2 = 0f;
-            Vector3 c0 = Vector3.zero, c1 = Vector3.zero, c2 = Vector3.zero;
-
-            for (int i = 0; i < rCamPts.Count; i++)
+            if (!reg.Success)
             {
-                Vector3 uc = rCamPts[i] - rMeanCam;
-                Vector3 wc = rWorldPts[i] - rMeanWorld;
-                float w = rWeights[i];
-                sumU2 += w * uc.sqrMagnitude;
-                sumW2 += w * wc.sqrMagnitude;
-                c0 += wc * (w * uc.x);
-                c1 += wc * (w * uc.y);
-                c2 += wc * (w * uc.z);
-            }
-            for (int i = 0; i < lCamPts.Count; i++)
-            {
-                Vector3 uc = lCamPts[i] - lMeanCam;
-                Vector3 wc = lWorldPts[i] - lMeanWorld;
-                float w = lWeights[i];
-                sumU2 += w * uc.sqrMagnitude;
-                sumW2 += w * wc.sqrMagnitude;
-                c0 += wc * (w * uc.x);
-                c1 += wc * (w * uc.y);
-                c2 += wc * (w * uc.z);
+                CalibrationStatusMessage = reg.DiagnosticMessage;
+                Debug.LogWarning("[ArmAvatarController] " + CalibrationStatusMessage);
+                return;
             }
 
-            float solvedScale = (sumU2 > 0.01f && sumW2 > 0.01f)
-                ? Mathf.Clamp(Mathf.Sqrt(sumW2 / sumU2), 0.65f, 1.50f)
-                : receiver.armScale;
+            // Apply calibrated physical D455C camera extrinsics into OpenXR Tracking Space
+            receiver.ApplyExtrinsicCalibration(reg.Rotation, reg.Translation, reg.Scale);
 
-            Quaternion qCam = Quaternion.Euler(receiver.cameraPitchOffsetDeg, receiver.cameraYawOffsetDeg, receiver.cameraRollOffsetDeg);
-            for (int iter = 0; iter < 25; iter++)
+            // Calibrate physical upper & forearm bone lengths from metric D455C measurements
+            if (receiver.measuredUpperArmLengthMeters >= 0.18f && receiver.measuredForearmLengthMeters >= 0.16f)
             {
-                Vector3 r0 = qCam * Vector3.right;
-                Vector3 r1 = qCam * Vector3.up;
-                Vector3 r2 = qCam * Vector3.forward;
-
-                float denom = Mathf.Abs(Vector3.Dot(r0, c0) + Vector3.Dot(r1, c1) + Vector3.Dot(r2, c2)) + 1e-6f;
-                Vector3 omega = (Vector3.Cross(r0, c0) + Vector3.Cross(r1, c1) + Vector3.Cross(r2, c2)) / denom;
-                float wAngle = omega.magnitude;
-                if (wAngle < 1e-5f) break;
-                qCam = (Quaternion.AngleAxis(wAngle * Mathf.Rad2Deg, omega / wAngle) * qCam).normalized;
+                prototypeUpperArmLength = Mathf.Clamp(receiver.measuredUpperArmLengthMeters * reg.Scale, 0.22f, 0.38f);
+                prototypeForearmLength = Mathf.Clamp(receiver.measuredForearmLengthMeters * reg.Scale, 0.20f, 0.34f);
+                receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
             }
 
-            Vector3 solvedEuler = qCam.eulerAngles;
-            float solvedPitch = Mathf.Clamp(NormalizeSignedAngle(solvedEuler.x), -35f, 35f);
-            float solvedYaw = NormalizeSignedAngle(solvedEuler.y);
-            float solvedRoll = Mathf.Clamp(NormalizeSignedAngle(solvedEuler.z), -35f, 35f);
-            qCam = Quaternion.Euler(solvedPitch, solvedYaw, solvedRoll);
-
-            receiver.armScale = solvedScale;
-            receiver.cameraYawOffsetDeg = solvedYaw;
-            receiver.cameraPitchOffsetDeg = solvedPitch;
-            receiver.cameraRollOffsetDeg = solvedRoll;
-
-            // 4. Solve Exact Right and Left 3D Shoulder Socket Offsets in Head-Yaw Space
-            Vector3 rShoulderSum = Vector3.zero, lShoulderSum = Vector3.zero;
-            float rShWeight = 0f, lShWeight = 0f;
-            float residualSum = 0f, residualWeight = 0f;
-
-            for (int i = 0; i < n - bestLag; i++)
+            // Update fallback head-relative shoulder offsets for HUD/status continuity
+            TrajectoryCalibSample finalSample = samples[samples.Count - 1];
+            Quaternion invFinalHeadYaw = Quaternion.Inverse(finalSample.HeadYawRot);
+            if (finalSample.HasRight && receiver.CamRightShoulderPos.sqrMagnitude > 0.01f)
             {
-                TrajectoryCalibSample ctrlSample = samples[i];
-                TrajectoryCalibSample camSample = samples[i + bestLag];
-                Quaternion invHeadYaw = Quaternion.Inverse(ctrlSample.HeadYawRot);
-
-                if (ctrlSample.HasRight && camSample.HasRight && camSample.RightConfidence > 0.35f)
-                {
-                    Vector3 mappedOffset = qCam * ((baseRot * camSample.RightCamRelWrist) * solvedScale);
-                    Vector3 exactShoulderWorld = ctrlSample.RightCtrlWorldPos - mappedOffset;
-                    Vector3 exactLocalOffset = invHeadYaw * (exactShoulderWorld - ctrlSample.HeadPos);
-                    rShoulderSum += exactLocalOffset * camSample.RightConfidence;
-                    rShWeight += camSample.RightConfidence;
-                }
-                if (ctrlSample.HasLeft && camSample.HasLeft && camSample.LeftConfidence > 0.35f)
-                {
-                    Vector3 mappedOffset = qCam * ((baseRot * camSample.LeftCamRelWrist) * solvedScale);
-                    Vector3 exactShoulderWorld = ctrlSample.LeftCtrlWorldPos - mappedOffset;
-                    Vector3 exactLocalOffset = invHeadYaw * (exactShoulderWorld - ctrlSample.HeadPos);
-                    lShoulderSum += exactLocalOffset * camSample.LeftConfidence;
-                    lShWeight += camSample.LeftConfidence;
-                }
+                Vector3 calWorldRShoulder = receiver.TransformCameraPointToWorld(receiver.CamRightShoulderPos);
+                Vector3 shLocalR = invFinalHeadYaw * (calWorldRShoulder - finalSample.HeadPos);
+                shoulderOffsetFromHead = new Vector3(
+                    Mathf.Clamp(shLocalR.x, 0.06f, 0.34f),
+                    Mathf.Clamp(shLocalR.y, -0.34f, -0.02f),
+                    Mathf.Clamp(shLocalR.z, -0.22f, 0.22f)
+                );
             }
-
-            if (rShWeight > 0.1f)
+            if (finalSample.HasLeft && receiver.CamLeftShoulderPos.sqrMagnitude > 0.01f)
             {
-                Vector3 oR = rShoulderSum / rShWeight;
-                oR.x = Mathf.Clamp(oR.x, 0.06f, 0.32f);
-                oR.y = Mathf.Clamp(oR.y, -0.32f, -0.03f);
-                oR.z = Mathf.Clamp(oR.z, -0.20f, 0.20f);
-                shoulderOffsetFromHead = oR;
-                hasIndependentLeftShoulder = (lShWeight > 0.1f);
+                Vector3 calWorldLShoulder = receiver.TransformCameraPointToWorld(receiver.CamLeftShoulderPos);
+                Vector3 shLocalL = invFinalHeadYaw * (calWorldLShoulder - finalSample.HeadPos);
+                leftShoulderIndependentOffset = new Vector3(
+                    Mathf.Clamp(shLocalL.x, -0.34f, -0.06f),
+                    Mathf.Clamp(shLocalL.y, -0.34f, -0.02f),
+                    Mathf.Clamp(shLocalL.z, -0.22f, 0.22f)
+                );
+                hasIndependentLeftShoulder = true;
             }
-
-            if (lShWeight > 0.1f)
-            {
-                Vector3 oL = lShoulderSum / lShWeight;
-                oL.x = Mathf.Clamp(oL.x, -0.32f, -0.06f);
-                oL.y = Mathf.Clamp(oL.y, -0.32f, -0.03f);
-                oL.z = Mathf.Clamp(oL.z, -0.20f, 0.20f);
-                if (rShWeight <= 0.1f)
-                {
-                    // Left-arm only mode: store mirrored X into main shoulderOffsetFromHead
-                    shoulderOffsetFromHead = new Vector3(-oL.x, oL.y, oL.z);
-                    hasIndependentLeftShoulder = false;
-                }
-                else
-                {
-                    // Both arms calibrated: lock independent Left Shoulder so bimanual midline matches to the mm!
-                    leftShoulderIndependentOffset = oL;
-                    hasIndependentLeftShoulder = true;
-                }
-            }
-
             UpdateShoulderAnchorsFromHeadset();
 
-            // 5. Compute Residual 3D Error (cm) Across All Recorded Points for Researcher Verification
-            for (int i = 0; i < n - bestLag; i++)
-            {
-                TrajectoryCalibSample ctrlSample = samples[i];
-                TrajectoryCalibSample camSample = samples[i + bestLag];
-                if (ctrlSample.HasRight && camSample.HasRight)
-                {
-                    Vector3 predShoulder = ctrlSample.HeadPos + ctrlSample.HeadYawRot * shoulderOffsetFromHead;
-                    Vector3 predWrist = predShoulder + qCam * ((baseRot * camSample.RightCamRelWrist) * solvedScale);
-                    residualSum += Vector3.Distance(predWrist, ctrlSample.RightCtrlWorldPos);
-                    residualWeight += 1f;
-                }
-                if (ctrlSample.HasLeft && camSample.HasLeft)
-                {
-                    Vector3 leftOff = hasIndependentLeftShoulder
-                        ? leftShoulderIndependentOffset
-                        : new Vector3(-shoulderOffsetFromHead.x, shoulderOffsetFromHead.y, shoulderOffsetFromHead.z);
-                    Vector3 predShoulder = ctrlSample.HeadPos + ctrlSample.HeadYawRot * leftOff;
-                    Vector3 predWrist = predShoulder + qCam * ((baseRot * camSample.LeftCamRelWrist) * solvedScale);
-                    residualSum += Vector3.Distance(predWrist, ctrlSample.LeftCtrlWorldPos);
-                    residualWeight += 1f;
-                }
-            }
-
-            float meanErrCm = (residualWeight > 0f) ? (residualSum / residualWeight) * 100f : 0f;
-
-            // 6. Refine 6-DOF IMU Wrist Orientation Offset using final resting controller orientation & lock handle origin
-            TrajectoryCalibSample finalSample = samples[n - 1];
-            if (finalSample.HasRight && _rightArmRig != null && _rightArmRig.HandBone != null)
+            // Refine 6-DOF IMU wrist orientation offset using final resting stop
+            if (finalSample.HasRight && finalSample.RightCtrlLive6DOF && _rightArmRig != null && _rightArmRig.HandBone != null)
             {
                 Quaternion desiredHandWorldRot = finalSample.RightCtrlWorldRot * Quaternion.Euler(90f, 0f, 0f);
                 Quaternion baseHandRot = _rightArmRig.HandBone.rotation * Quaternion.Inverse(_rightArmRig.CalibratedHandRotOffset);
@@ -1004,7 +834,7 @@ namespace PsychophysicsVR.Tracking
                     machineHandleOrigin.gameObject.SetActive(true);
                 }
             }
-            if (finalSample.HasLeft && _leftArmRig != null && _leftArmRig.HandBone != null)
+            if (finalSample.HasLeft && finalSample.LeftCtrlLive6DOF && _leftArmRig != null && _leftArmRig.HandBone != null)
             {
                 Quaternion desiredHandWorldRot = finalSample.LeftCtrlWorldRot * Quaternion.Euler(90f, 0f, 0f);
                 Quaternion baseHandRot = _leftArmRig.HandBone.rotation * Quaternion.Inverse(_leftArmRig.CalibratedHandRotOffset);
@@ -1012,22 +842,60 @@ namespace PsychophysicsVR.Tracking
                 _leftArmRig.CalibratedHandRotOffset = Quaternion.RotateTowards(Quaternion.identity, localDelta, 30f);
             }
 
-            // Lock high-precision 3D path fit so background auto-align doesn't drift over it
-            receiver.continuousAutoCalibration = false;
             ResetArmElbowPoles();
             SavePersistentSettings();
 
             _calibrationFlashTimer = 4.0f;
-            CalibrationStatusMessage = $"3D Path Calibrated! Err={meanErrCm:F1}cm | Lag={bestLag}f | Scale={solvedScale:F2}x | YPR=({solvedYaw:F0},{solvedPitch:F0},{solvedRoll:F0})";
+            CalibrationStatusMessage = $"Extrinsic Calibrated! RMS={reg.RmsErrorMeters * 100f:F1}cm (Max={reg.MaxErrorMeters * 100f:F1}cm) | s={reg.Scale:F2}x | {reg.PointCount} stops";
             Debug.Log($"[ArmAvatarController] {CalibrationStatusMessage}");
         }
 
-        private static float NormalizeSignedAngle(float deg)
+        private static void CollectStopMedians(
+            List<TrajectoryCalibSample> samples,
+            bool isRight,
+            int maxStops,
+            List<Vector3> outCamPts,
+            List<Vector3> outVrPts,
+            List<float> outWeights)
         {
-            deg %= 360f;
-            if (deg > 180f) deg -= 360f;
-            if (deg < -180f) deg += 360f;
-            return deg;
+            for (int stop = 0; stop < maxStops; stop++)
+            {
+                List<Vector3> cCluster = new List<Vector3>(32);
+                List<Vector3> vCluster = new List<Vector3>(32);
+                float confSum = 0f;
+
+                for (int i = 0; i < samples.Count; i++)
+                {
+                    TrajectoryCalibSample s = samples[i];
+                    if (s.StopIndex != stop) continue;
+
+                    if (isRight)
+                    {
+                        if (s.HasRight && s.RightCtrlLive6DOF && s.RightConfidence > 0.40f && s.RightCamPalmPos.sqrMagnitude > 0.005f)
+                        {
+                            cCluster.Add(s.RightCamPalmPos);
+                            vCluster.Add(s.RightCtrlTrackingPos);
+                            confSum += s.RightConfidence;
+                        }
+                    }
+                    else
+                    {
+                        if (s.HasLeft && s.LeftCtrlLive6DOF && s.LeftConfidence > 0.40f && s.LeftCamPalmPos.sqrMagnitude > 0.005f)
+                        {
+                            cCluster.Add(s.LeftCamPalmPos);
+                            vCluster.Add(s.LeftCtrlTrackingPos);
+                            confSum += s.LeftConfidence;
+                        }
+                    }
+                }
+
+                if (cCluster.Count >= 3)
+                {
+                    outCamPts.Add(SimilarityRegistrationSolver.ComputeGeometricMedian(cCluster));
+                    outVrPts.Add(SimilarityRegistrationSolver.ComputeGeometricMedian(vCluster));
+                    outWeights.Add(confSum / cCluster.Count);
+                }
+            }
         }
 
         private void OnDisable()
@@ -1081,7 +949,11 @@ namespace PsychophysicsVR.Tracking
         {
             if (rig == null || rig.UpperArmBone == null) return;
 
-            if (rig.ShoulderAnchor != null)
+            if (receiver != null && receiver.useExtrinsicCameraRegistration && hasTracking)
+            {
+                rig.UpperArmBone.position = sIn;
+            }
+            else if (rig.ShoulderAnchor != null)
             {
                 rig.UpperArmBone.position = rig.ShoulderAnchor.position;
             }
@@ -1198,10 +1070,21 @@ namespace PsychophysicsVR.Tracking
             float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
 
             Quaternion headYaw = _vrCamera != null ? Quaternion.Euler(0f, _vrCamera.transform.eulerAngles.y, 0f) : Quaternion.identity;
-            Quaternion invHeadYaw = Quaternion.Inverse(headYaw);
+            Quaternion torsoYaw = headYaw;
+            if (receiver != null && receiver.useExtrinsicCameraRegistration)
+            {
+                Vector3 chestRightXZ = new Vector3(receiver.ShoulderPos.x - receiver.LeftShoulderPos.x, 0f, receiver.ShoulderPos.z - receiver.LeftShoulderPos.z);
+                if (chestRightXZ.magnitude > 0.14f)
+                {
+                    Vector3 torsoFwd = Vector3.Cross(chestRightXZ.normalized, Vector3.up);
+                    if (torsoFwd.sqrMagnitude > 0.01f)
+                        torsoYaw = Quaternion.LookRotation(torsoFwd.normalized, Vector3.up);
+                }
+            }
+            Quaternion invTorsoYaw = Quaternion.Inverse(torsoYaw);
 
             // --- 1. Smooth C-infinity Soft-Sigmoid Wrist Anatomical Bounds ---
-            Vector3 localWristRelShoulder = invHeadYaw * (wristTarget - shoulderPos);
+            Vector3 localWristRelShoulder = invTorsoYaw * (wristTarget - shoulderPos);
             localWristRelShoulder.z = BiomechanicalMath.SoftMax(localWristRelShoulder.z, -0.10f, 30f);
 
             bool isHoldingHeadset = false;
@@ -1213,7 +1096,7 @@ namespace PsychophysicsVR.Tracking
                     isHoldingHeadset = true;
                 }
             }
-            Vector3 boundedWristTarget = shoulderPos + headYaw * localWristRelShoulder;
+            Vector3 boundedWristTarget = shoulderPos + torsoYaw * localWristRelShoulder;
 
             // --- 2. Critically Damped Second-Order (CDSO) PD Spring on Wrist Trajectory ---
             if (!rig.PoseInitialized)
@@ -1225,25 +1108,25 @@ namespace PsychophysicsVR.Tracking
 
             Vector3 toWrist = smoothedWrist - shoulderPos;
             float c = Mathf.Clamp(toWrist.magnitude, minReach, maxReach);
-            Vector3 dirToWrist = toWrist.sqrMagnitude > 0.0001f ? toWrist.normalized : (headYaw * Vector3.forward);
+            Vector3 dirToWrist = toWrist.sqrMagnitude > 0.0001f ? toWrist.normalized : (torsoYaw * Vector3.forward);
 
             float cosAngleA = Mathf.Clamp((a * a + c * c - b * b) / (2f * a * c), -1f, 1f);
             float sinAngleA = Mathf.Sqrt(Mathf.Max(0f, 1f - cosAngleA * cosAngleA));
 
             // --- 3. Smooth C-infinity Soft-Sigmoid Elbow Anatomical Constraints ---
-            Vector3 anatomicalPoleWorld = (headYaw * new Vector3(0.38f * sideSign, -0.90f, -0.15f)).normalized;
+            Vector3 anatomicalPoleWorld = (torsoYaw * new Vector3(0.38f * sideSign, -0.90f, -0.15f)).normalized;
 
-            Vector3 localElbowRelShoulder = invHeadYaw * (elbowHint - shoulderPos);
+            Vector3 localElbowRelShoulder = invTorsoYaw * (elbowHint - shoulderPos);
             // Smoothly prevent upward elbow inversions & medial chest crossings with zero step discontinuities!
             localElbowRelShoulder.y = BiomechanicalMath.SoftMin(localElbowRelShoulder.y, -0.03f, 18f);
             localElbowRelShoulder.x = sideSign * BiomechanicalMath.SoftMax(localElbowRelShoulder.x * sideSign, -0.10f, 22f);
 
-            Vector3 clampedObsElbowDir = (headYaw * localElbowRelShoulder).normalized;
+            Vector3 clampedObsElbowDir = (torsoYaw * localElbowRelShoulder).normalized;
 
             Vector3 obsPerp = clampedObsElbowDir - Vector3.Dot(clampedObsElbowDir, dirToWrist) * dirToWrist;
             Vector3 polePerp = anatomicalPoleWorld - Vector3.Dot(anatomicalPoleWorld, dirToWrist) * dirToWrist;
             if (polePerp.sqrMagnitude < 0.001f)
-                polePerp = headYaw * Vector3.down;
+                polePerp = torsoYaw * Vector3.down;
             polePerp.Normalize();
 
             Vector3 targetElbowPerp;
@@ -1563,9 +1446,9 @@ namespace PsychophysicsVR.Tracking
                 ? (receiver.autoCalibrationLocked ? "<color=#66EEFF><b>AUTO-LOCKED</b></color>" : "<color=#FFEE66><b>AUTO-ALIGNING</b></color>")
                 : "<color=#CCCCCC><b>MANUAL</b></color>";
 
-            GUILayout.Label($"<b>Pimax + D455C v6.5 (HMD-Anchored Ctrl + 2.8cm Precision)</b> | {fingerBadge} | {autoBadge}", labelStyle);
+            GUILayout.Label($"<b>Pimax + D455C v7.0 (Horn-Umeyama 5-Stop Extrinsic + Priority 6-DOF Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
             GUILayout.Label($"Status: <b>{CalibrationStatusMessage}</b>", labelStyle);
-            GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [F] Call Ctrl | [B/Y]=Mesh [Grip]=Arm</color>", labelStyle);
+            GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [Grip/StickClick]=Recenter | [B/Y]=Mesh</color>", labelStyle);
 
             GUILayout.BeginHorizontal();
             GUI.backgroundColor = _calibrationFlashTimer > 0f ? Color.green : new Color(0.15f, 0.85f, 1f);
@@ -1574,12 +1457,12 @@ namespace PsychophysicsVR.Tracking
                 PerformOneClickCalibration();
             }
             GUI.backgroundColor = new Color(0.25f, 0.95f, 0.55f);
-            if (GUILayout.Button("4-Stop Hold Calib", btnStyle, GUILayout.Height(34)))
+            if (GUILayout.Button("5-Stop Extrinsic Calib", btnStyle, GUILayout.Height(34)))
             {
                 GetComponent<VRDashboardAndController>()?.StartGuidedPathCalibrationPrompt();
             }
             GUI.backgroundColor = new Color(1.0f, 0.58f, 0.18f);
-            if (GUILayout.Button("Call Ctrl (F)", btnStyle, GUILayout.Height(34)))
+            if (GUILayout.Button("Ping Ctrl", btnStyle, GUILayout.Height(34)))
             {
                 GetComponent<VRDashboardAndController>()?.ForceCallControllerPosition();
             }

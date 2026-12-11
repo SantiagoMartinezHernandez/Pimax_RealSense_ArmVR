@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace PsychophysicsVR.Tracking
@@ -389,6 +390,290 @@ namespace PsychophysicsVR.Tracking
                 LastValue = alpha * value + (1.0f - alpha) * LastValue;
                 return LastValue;
             }
+        }
+    }
+
+    public struct SimilarityRegistrationResult
+    {
+        public bool Success;
+        public Quaternion Rotation;
+        public Vector3 Translation;
+        public float Scale;
+        public float RmsErrorMeters;
+        public float MaxErrorMeters;
+        public Vector3 VrSpanMeters;
+        public int PointCount;
+        public string DiagnosticMessage;
+    }
+
+    /// <summary>
+    /// Closed-form global 3D similarity registration:
+    ///   - Weiszfeld geometric median per cluster (robust against transient outliers)
+    ///   - Horn (1987) closed-form unit quaternion via exact 4x4 Jacobi eigensolver
+    ///   - Umeyama (1991) isotropic scale + weighted centroid translation
+    ///   - Huber IRLS (3 passes) to reject residual tracking glitches
+    /// Solves p_vr = t + s * (R * p_cam) globally with zero 180-degree local minima.
+    /// </summary>
+    public static class SimilarityRegistrationSolver
+    {
+        public static Vector3 ComputeGeometricMedian(List<Vector3> pts)
+        {
+            if (pts == null || pts.Count == 0) return Vector3.zero;
+            if (pts.Count == 1) return pts[0];
+
+            Vector3 est = Vector3.zero;
+            for (int i = 0; i < pts.Count; i++)
+                est += pts[i];
+            est /= pts.Count;
+
+            for (int iter = 0; iter < 10; iter++)
+            {
+                Vector3 num = Vector3.zero;
+                float den = 0f;
+                for (int i = 0; i < pts.Count; i++)
+                {
+                    float d = Mathf.Max(Vector3.Distance(pts[i], est), 1e-4f);
+                    float w = 1f / d;
+                    num += pts[i] * w;
+                    den += w;
+                }
+                if (den > 1e-6f)
+                    est = num / den;
+            }
+            return est;
+        }
+
+        public static SimilarityRegistrationResult SolveHornUmeyamaIRLS(
+            List<Vector3> camPts,
+            List<Vector3> vrPts,
+            List<float> baseWeights,
+            bool solveScale = true,
+            float minScale = 0.75f,
+            float maxScale = 1.35f)
+        {
+            SimilarityRegistrationResult result = new SimilarityRegistrationResult
+            {
+                Rotation = Quaternion.identity,
+                Translation = Vector3.zero,
+                Scale = 1.0f
+            };
+
+            if (camPts == null || vrPts == null || camPts.Count != vrPts.Count || camPts.Count < 4)
+            {
+                result.DiagnosticMessage = "Calibration failed: need at least 4 non-coplanar stop pairs.";
+                return result;
+            }
+
+            int n = camPts.Count;
+            result.PointCount = n;
+
+            Vector3 vMin = vrPts[0], vMax = vrPts[0];
+            for (int i = 1; i < n; i++)
+            {
+                vMin = Vector3.Min(vMin, vrPts[i]);
+                vMax = Vector3.Max(vMax, vrPts[i]);
+            }
+            result.VrSpanMeters = vMax - vMin;
+            if (result.VrSpanMeters.magnitude < 0.15f)
+            {
+                result.DiagnosticMessage = $"Calibration rejected: 3D controller span too small ({result.VrSpanMeters.magnitude * 100f:F1}cm).";
+                return result;
+            }
+
+            float[] weights = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                float bw = (baseWeights != null && i < baseWeights.Count) ? Mathf.Max(0.05f, baseWeights[i]) : 1.0f;
+                weights[i] = bw;
+            }
+
+            const float huberDelta = 0.035f;
+            Quaternion bestQ = Quaternion.identity;
+            float bestScale = 1.0f;
+            Vector3 bestT = Vector3.zero;
+
+            for (int pass = 0; pass < 3; pass++)
+            {
+                double wSum = 0.0;
+                Vector3 cBar = Vector3.zero;
+                Vector3 vBar = Vector3.zero;
+                for (int i = 0; i < n; i++)
+                {
+                    float w = weights[i];
+                    cBar += camPts[i] * w;
+                    vBar += vrPts[i] * w;
+                    wSum += w;
+                }
+                if (wSum < 1e-6)
+                {
+                    result.DiagnosticMessage = "Calibration failed: total sample weight is zero.";
+                    return result;
+                }
+                float invW = (float)(1.0 / wSum);
+                cBar *= invW;
+                vBar *= invW;
+
+                double sxx = 0, sxy = 0, sxz = 0;
+                double syx = 0, syy = 0, syz = 0;
+                double szx = 0, szy = 0, szz = 0;
+
+                for (int i = 0; i < n; i++)
+                {
+                    float w = weights[i];
+                    Vector3 c = camPts[i] - cBar;
+                    Vector3 v = vrPts[i] - vBar;
+                    sxx += w * c.x * v.x; sxy += w * c.x * v.y; sxz += w * c.x * v.z;
+                    syx += w * c.y * v.x; syy += w * c.y * v.y; syz += w * c.y * v.z;
+                    szx += w * c.z * v.x; szy += w * c.z * v.y; szz += w * c.z * v.z;
+                }
+
+                double[,] matN = new double[4, 4];
+                matN[0, 0] = sxx + syy + szz;
+                matN[0, 1] = syz - szy;
+                matN[0, 2] = szx - sxz;
+                matN[0, 3] = sxy - syx;
+
+                matN[1, 0] = matN[0, 1];
+                matN[1, 1] = sxx - syy - szz;
+                matN[1, 2] = sxy + syx;
+                matN[1, 3] = szx + sxz;
+
+                matN[2, 0] = matN[0, 2];
+                matN[2, 1] = matN[1, 2];
+                matN[2, 2] = -sxx + syy - szz;
+                matN[2, 3] = syz + szy;
+
+                matN[3, 0] = matN[0, 3];
+                matN[3, 1] = matN[1, 3];
+                matN[3, 2] = matN[2, 3];
+                matN[3, 3] = -sxx - syy + szz;
+
+                bestQ = SolveMaxEigenvectorQuaternion(matN);
+
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < n; i++)
+                {
+                    float w = weights[i];
+                    Vector3 rc = bestQ * (camPts[i] - cBar);
+                    Vector3 vc = vrPts[i] - vBar;
+                    num += w * Vector3.Dot(vc, rc);
+                    den += w * (camPts[i] - cBar).sqrMagnitude;
+                }
+
+                bestScale = (solveScale && den > 1e-6)
+                    ? Mathf.Clamp((float)(num / den), minScale, maxScale)
+                    : 1.0f;
+
+                bestT = vBar - (bestQ * cBar) * bestScale;
+
+                if (pass < 2)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        float bw = (baseWeights != null && i < baseWeights.Count) ? Mathf.Max(0.05f, baseWeights[i]) : 1.0f;
+                        Vector3 pred = bestT + (bestQ * camPts[i]) * bestScale;
+                        float err = Vector3.Distance(vrPts[i], pred);
+                        weights[i] = bw * (err <= huberDelta ? 1.0f : huberDelta / Mathf.Max(err, 1e-5f));
+                    }
+                }
+            }
+
+            double sqErrSum = 0.0;
+            float maxErr = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 pred = bestT + (bestQ * camPts[i]) * bestScale;
+                float err = Vector3.Distance(vrPts[i], pred);
+                sqErrSum += err * err;
+                if (err > maxErr) maxErr = err;
+            }
+
+            result.Success = true;
+            result.Rotation = bestQ;
+            result.Translation = bestT;
+            result.Scale = bestScale;
+            result.RmsErrorMeters = Mathf.Sqrt((float)(sqErrSum / n));
+            result.MaxErrorMeters = maxErr;
+            result.DiagnosticMessage = $"OK (RMS={result.RmsErrorMeters * 100f:F1}cm, Max={maxErr * 100f:F1}cm, s={bestScale:F2}x)";
+            return result;
+        }
+
+        private static Quaternion SolveMaxEigenvectorQuaternion(double[,] matN)
+        {
+            double[,] v = new double[4, 4];
+            for (int i = 0; i < 4; i++) v[i, i] = 1.0;
+
+            for (int sweep = 0; sweep < 14; sweep++)
+            {
+                double offDiag = 0.0;
+                for (int p = 0; p < 3; p++)
+                {
+                    for (int q = p + 1; q < 4; q++)
+                    {
+                        offDiag += Math.Abs(matN[p, q]);
+                    }
+                }
+                if (offDiag < 1e-12) break;
+
+                for (int p = 0; p < 3; p++)
+                {
+                    for (int q = p + 1; q < 4; q++)
+                    {
+                        double npq = matN[p, q];
+                        if (Math.Abs(npq) < 1e-13) continue;
+
+                        double tau = (matN[q, q] - matN[p, p]) / (2.0 * npq);
+                        double t = (tau >= 0.0)
+                            ? (1.0 / (tau + Math.Sqrt(1.0 + tau * tau)))
+                            : (-1.0 / (-tau + Math.Sqrt(1.0 + tau * tau)));
+                        double c = 1.0 / Math.Sqrt(1.0 + t * t);
+                        double s = t * c;
+
+                        double npp = matN[p, p] - t * npq;
+                        double nqq = matN[q, q] + t * npq;
+                        matN[p, p] = npp;
+                        matN[q, q] = nqq;
+                        matN[p, q] = 0.0;
+                        matN[q, p] = 0.0;
+
+                        for (int k = 0; k < 4; k++)
+                        {
+                            if (k == p || k == q) continue;
+                            double nkp = c * matN[k, p] - s * matN[k, q];
+                            double nkq = s * matN[k, p] + c * matN[k, q];
+                            matN[k, p] = nkp; matN[p, k] = nkp;
+                            matN[k, q] = nkq; matN[q, k] = nkq;
+                        }
+
+                        for (int k = 0; k < 4; k++)
+                        {
+                            double vkp = c * v[k, p] - s * v[k, q];
+                            double vkq = s * v[k, p] + c * v[k, q];
+                            v[k, p] = vkp;
+                            v[k, q] = vkq;
+                        }
+                    }
+                }
+            }
+
+            int bestCol = 0;
+            double bestVal = matN[0, 0];
+            for (int cIdx = 1; cIdx < 4; cIdx++)
+            {
+                if (matN[cIdx, cIdx] > bestVal)
+                {
+                    bestVal = matN[cIdx, cIdx];
+                    bestCol = cIdx;
+                }
+            }
+
+            double qw = v[0, bestCol];
+            double qx = v[1, bestCol];
+            double qy = v[2, bestCol];
+            double qz = v[3, bestCol];
+            double norm = Math.Sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+            if (norm < 1e-8) return Quaternion.identity;
+            return new Quaternion((float)(qx / norm), (float)(qy / norm), (float)(qz / norm), (float)(qw / norm));
         }
     }
 }

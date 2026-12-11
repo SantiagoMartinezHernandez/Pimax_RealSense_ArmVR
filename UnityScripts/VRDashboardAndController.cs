@@ -11,16 +11,15 @@ using UnityEngine.InputSystem.XR;
 namespace PsychophysicsVR.Tracking
 {
     /// <summary>
-    /// v6.5 In-Headset 3D World-Space VR Dashboard + High-Precision 4-Stop Calibration
-    /// + HMD-Relative Controller Anchoring + Force-Call Controller Locator:
-    ///   - Anchors controller OpenXR poses directly relative to XRNode.CenterEye / HMD so room-origin
-    ///     offsets never make controllers disappear or off-shoot calibration.
-    ///   - Separates devicePosition from pointerPosition bindings to eliminate multi-binding jumps,
-    ///     and snaps springs on re-acquisition (>20 cm jump) to prevent overshoot.
-    ///   - Adds Force-Call / Ping Controller Position ([F] key, VR/Desktop button, or any controller
-    ///     button wake-up) with a 1.6s glowing locator flash.
-    ///   - Shrinks calibration target spheres to 2.8 cm (with 8 mm bullseye core) & wand tip to 1.6 cm
-    ///     with a tight 6.5 cm capture radius for higher spatial precision.
+    /// v7.0 Priority Always-Visible 6-DOF VR Controllers + Zero-Keyboard In-VR 5-Stop Extrinsic Calibration:
+    ///   - Queries InputTracking.GetNodeStates + InputDevices + InputSystem, prioritizes true Live6DOF
+    ///     positions over Orientation3DOF/Disconnected states, and locks controller visuals via
+    ///     Application.onBeforeRender through Camera Offset (XR Tracking Space) with zero Euler gimbal flip.
+    ///   - Precision controller crosshair centered directly at grip origin (0,0,0) with color-coded live
+    ///     tracking status (Cyan/Orange = Live 6-DOF, Yellow = 3-DOF optical occluded, Red = Disconnected).
+    ///   - Zero GPU material allocations per frame (Unlit sharedMaterial mutated in-place).
+    ///   - Zero-keyboard In-VR 5-Stop Move &amp; Hold Extrinsic Calibration: Thumbstick-Click/Grip recenters
+    ///     orbs in front of headset; Trigger/A/X or auto-hold captures strictly 6-DOF + D455C-valid pairs.
     /// </summary>
     public class VRDashboardAndController : MonoBehaviour
     {
@@ -30,6 +29,20 @@ namespace PsychophysicsVR.Tracking
             WaitingForUserStart = 1,
             GlidingToStop = 2,
             HoldingAtStop = 3
+        }
+
+        private enum CtrlTrackingQuality
+        {
+            Disconnected = 0,
+            Orientation3DOF = 1,
+            Live6DOF = 2
+        }
+
+        private class WandVisualRefs
+        {
+            public Transform Root;
+            public Color BaseColor;
+            public readonly List<GameObject> StatusObjects = new List<GameObject>(4);
         }
 
         [Header("References")]
@@ -55,8 +68,10 @@ namespace PsychophysicsVR.Tracking
         private Transform _cursorDot;
         private Transform _rightCtrlMarker;
         private Transform _leftCtrlMarker;
+        private WandVisualRefs _rightWandRefs;
+        private WandVisualRefs _leftWandRefs;
 
-        // Critically Damped Visual Interpolation Springs for smooth 90/120fps wand rendering
+        // Fast springs used only for smooth 3-DOF fallback transitions; Live 6-DOF renders 1:1
         private readonly CriticallyDampedSpring3D _rightWandPosSpring = new CriticallyDampedSpring3D();
         private readonly CriticallyDampedQuaternion _rightWandRotSpring = new CriticallyDampedQuaternion();
         private readonly CriticallyDampedSpring3D _leftWandPosSpring = new CriticallyDampedSpring3D();
@@ -65,7 +80,7 @@ namespace PsychophysicsVR.Tracking
         private float _rightCtrlSpeed, _leftCtrlSpeed;
         private bool _hasPrevRawRight, _hasPrevRawLeft;
 
-        // 4-Stop Move & Hold Guided Calibration State
+        // 5-Stop Move & Hold Guided Extrinsic Calibration State
         private GuidedCalibState _guidedState = GuidedCalibState.Idle;
         private GameObject _guidedArenaRoot;
         private Transform _rightTargetOrb;
@@ -82,10 +97,12 @@ namespace PsychophysicsVR.Tracking
         private float _stopTransitionTimer;
         private float _stopHoldTimer;
         private float _orbHoldStartTimer;
+        private float _recenterFlashTimer;
         private bool _manualForceCaptureActive;
-        private const float StopGlideDuration = 0.75f;
-        private const float StopHoldDuration = 1.20f;
-        private const int TotalStops = 4;
+        private const float StopGlideDuration = 0.65f;
+        private const float StopHoldDuration = 1.25f;
+        private const float SettleDiscardSeconds = 0.25f;
+        private const int TotalStops = 5;
         private const float TargetOrbDiameter = 0.028f;
         private const float TargetCaptureRadius = 0.065f;
 
@@ -93,8 +110,6 @@ namespace PsychophysicsVR.Tracking
         private string _ctrlPingStatusMsg = "";
 
         private readonly List<TrajectoryCalibSample> _recordedSamples = new List<TrajectoryCalibSample>(1024);
-        private readonly List<Vector3> _recordedRightOrbPositions = new List<Vector3>(1024);
-        private readonly List<Vector3> _recordedLeftOrbPositions = new List<Vector3>(1024);
         private float _rightCtrlTravelDuringPath;
         private float _leftCtrlTravelDuringPath;
         private Vector3 _prevSampleRightCtrlPos;
@@ -102,14 +117,21 @@ namespace PsychophysicsVR.Tracking
         private bool _hasPrevSampleRightCtrl;
         private bool _hasPrevSampleLeftCtrl;
 
-        // Cached controller states so markers never flicker/disappear on a dropped frame
+        // Cached controller states so markers never disappear on a momentary 3-DOF drop
         private bool _hasCachedRight;
         private Vector3 _cachedRightPos;
+        private Vector3 _cachedRightTrackingPos;
         private Quaternion _cachedRightRot = Quaternion.identity;
+        private Quaternion _cachedRightTrackingRot = Quaternion.identity;
         private bool _hasCachedLeft;
         private Vector3 _cachedLeftPos;
+        private Vector3 _cachedLeftTrackingPos;
         private Quaternion _cachedLeftRot = Quaternion.identity;
+        private Quaternion _cachedLeftTrackingRot = Quaternion.identity;
+        private CtrlTrackingQuality _rightQuality = CtrlTrackingQuality.Disconnected;
+        private CtrlTrackingQuality _leftQuality = CtrlTrackingQuality.Disconnected;
         private readonly List<UnityEngine.XR.InputDevice> _xrDeviceCache = new List<UnityEngine.XR.InputDevice>(8);
+        private readonly List<XRNodeState> _xrNodeStates = new List<XRNodeState>(16);
 
 #if ENABLE_INPUT_SYSTEM
         private class HandInputActions
@@ -118,11 +140,14 @@ namespace PsychophysicsVR.Tracking
             public InputAction FallbackPosAction;
             public InputAction RotAction;
             public InputAction FallbackRotAction;
+            public InputAction IsTrackedAction;
+            public InputAction TrackingStateAction;
             public InputAction TriggerAction;
             public InputAction GripAction;
             public InputAction PrimaryAction;
             public InputAction SecondaryAction;
             public InputAction StickAction;
+            public InputAction StickClickAction;
 
             public HandInputActions(string handTag)
             {
@@ -138,6 +163,12 @@ namespace PsychophysicsVR.Tracking
                 FallbackRotAction = new InputAction($"{handTag}_FallbackRot", InputActionType.Value, expectedControlType: "Quaternion");
                 FallbackRotAction.AddBinding($"<XRController>{{{handTag}}}/pointerRotation");
 
+                IsTrackedAction = new InputAction($"{handTag}_IsTracked", InputActionType.Button);
+                IsTrackedAction.AddBinding($"<XRController>{{{handTag}}}/isTracked");
+
+                TrackingStateAction = new InputAction($"{handTag}_TrackState", InputActionType.Value, expectedControlType: "Integer");
+                TrackingStateAction.AddBinding($"<XRController>{{{handTag}}}/trackingState");
+
                 TriggerAction = new InputAction($"{handTag}_Trig", InputActionType.Button);
                 TriggerAction.AddBinding($"<XRController>{{{handTag}}}/triggerPressed");
 
@@ -152,6 +183,9 @@ namespace PsychophysicsVR.Tracking
 
                 StickAction = new InputAction($"{handTag}_Stick", InputActionType.Value, expectedControlType: "Vector2");
                 StickAction.AddBinding($"<XRController>{{{handTag}}}/thumbstick");
+
+                StickClickAction = new InputAction($"{handTag}_StickClick", InputActionType.Button);
+                StickClickAction.AddBinding($"<XRController>{{{handTag}}}/thumbstickClicked");
             }
 
             public void Enable()
@@ -160,11 +194,14 @@ namespace PsychophysicsVR.Tracking
                 FallbackPosAction.Enable();
                 RotAction.Enable();
                 FallbackRotAction.Enable();
+                IsTrackedAction.Enable();
+                TrackingStateAction.Enable();
                 TriggerAction.Enable();
                 GripAction.Enable();
                 PrimaryAction.Enable();
                 SecondaryAction.Enable();
                 StickAction.Enable();
+                StickClickAction.Enable();
             }
 
             public void Disable()
@@ -173,11 +210,14 @@ namespace PsychophysicsVR.Tracking
                 FallbackPosAction.Disable();
                 RotAction.Disable();
                 FallbackRotAction.Disable();
+                IsTrackedAction.Disable();
+                TrackingStateAction.Disable();
                 TriggerAction.Disable();
                 GripAction.Disable();
                 PrimaryAction.Disable();
                 SecondaryAction.Disable();
                 StickAction.Disable();
+                StickClickAction.Disable();
             }
 
             public void Dispose()
@@ -186,11 +226,14 @@ namespace PsychophysicsVR.Tracking
                 FallbackPosAction.Dispose();
                 RotAction.Dispose();
                 FallbackRotAction.Dispose();
+                IsTrackedAction.Dispose();
+                TrackingStateAction.Dispose();
                 TriggerAction.Dispose();
                 GripAction.Dispose();
                 PrimaryAction.Dispose();
                 SecondaryAction.Dispose();
                 StickAction.Dispose();
+                StickClickAction.Dispose();
             }
         }
 
@@ -221,16 +264,22 @@ namespace PsychophysicsVR.Tracking
         private bool _prevRSecondary, _prevLSecondary;
         private bool _prevRGrip, _prevLGrip;
         private bool _prevRTrigger, _prevLTrigger;
+        private bool _prevRStickClick, _prevLStickClick;
 
         private struct ControllerState
         {
-            public bool Tracked;
+            public CtrlTrackingQuality Quality;
+            public bool Tracked => Quality != CtrlTrackingQuality.Disconnected;
+            public bool IsLive6DOF => Quality == CtrlTrackingQuality.Live6DOF;
             public Vector3 WorldPos;
             public Quaternion WorldRot;
+            public Vector3 TrackingPos;
+            public Quaternion TrackingRot;
             public bool Primary;
             public bool Secondary;
             public bool Grip;
             public bool Trigger;
+            public bool StickClick;
             public Vector2 Stick;
         }
 
@@ -242,10 +291,12 @@ namespace PsychophysicsVR.Tracking
             _rightActions.Enable();
             _leftActions.Enable();
 #endif
+            Application.onBeforeRender += OnBeforeRenderUpdateControllers;
         }
 
         private void OnDisable()
         {
+            Application.onBeforeRender -= OnBeforeRenderUpdateControllers;
 #if ENABLE_INPUT_SYSTEM
             _rightActions?.Disable();
             _leftActions?.Disable();
@@ -288,6 +339,9 @@ namespace PsychophysicsVR.Tracking
                     _ctrlPingStatusMsg = "";
             }
 
+            if (_recenterFlashTimer > 0f)
+                _recenterFlashTimer -= Time.unscaledDeltaTime;
+
             if (_flashTimer > 0f)
             {
                 _flashTimer -= Time.unscaledDeltaTime;
@@ -320,10 +374,156 @@ namespace PsychophysicsVR.Tracking
             RefreshDynamicButtonLabels();
         }
 
+        private void OnBeforeRenderUpdateControllers()
+        {
+            if (!Application.isPlaying) return;
+            if (_vrCam == null)
+                _vrCam = Camera.main != null ? Camera.main : UnityEngine.Object.FindFirstObjectByType<Camera>();
+
+            ControllerState right = ReadControllerState(isLeft: false);
+            ControllerState left = ReadControllerState(isLeft: true);
+
+            ActiveArmMode mode = controller != null ? controller.activeArmMode : ActiveArmMode.RightArmOnly;
+            bool inCalib = (_guidedState != GuidedCalibState.Idle);
+            bool needRight = !inCalib || (mode == ActiveArmMode.RightArmOnly || mode == ActiveArmMode.BothArms);
+            bool needLeft = !inCalib || (mode == ActiveArmMode.LeftArmOnly || mode == ActiveArmMode.BothArms);
+
+            ApplyLiveControllerRenderState(right, isRight: true, needRight, inCalib);
+            ApplyLiveControllerRenderState(left, isLeft: false, needLeft, inCalib);
+        }
+
+        private void ApplyLiveControllerRenderState(ControllerState state, bool isRight, bool visible, bool requireVisible)
+        {
+            Transform marker = isRight ? _rightCtrlMarker : _leftCtrlMarker;
+            WandVisualRefs refs = isRight ? _rightWandRefs : _leftWandRefs;
+            if (marker == null) return;
+
+            bool hasCache = isRight ? _hasCachedRight : _hasCachedLeft;
+            Vector3 cachedPos = isRight ? _cachedRightPos : _cachedLeftPos;
+            Quaternion cachedRot = isRight ? _cachedRightRot : _cachedLeftRot;
+
+            Vector3 renderPos;
+            Quaternion renderRot;
+            CtrlTrackingQuality q = state.Quality;
+
+            if (state.IsLive6DOF)
+            {
+                if (isRight)
+                {
+                    _hasCachedRight = true;
+                    _cachedRightPos = state.WorldPos;
+                    _cachedRightRot = state.WorldRot;
+                    _cachedRightTrackingPos = state.TrackingPos;
+                    _cachedRightTrackingRot = state.TrackingRot;
+                    _rightQuality = CtrlTrackingQuality.Live6DOF;
+                    _rightWandPosSpring.Snap(state.WorldPos);
+                    _rightWandRotSpring.Snap(state.WorldRot);
+                }
+                else
+                {
+                    _hasCachedLeft = true;
+                    _cachedLeftPos = state.WorldPos;
+                    _cachedLeftRot = state.WorldRot;
+                    _cachedLeftTrackingPos = state.TrackingPos;
+                    _cachedLeftTrackingRot = state.TrackingRot;
+                    _leftQuality = CtrlTrackingQuality.Live6DOF;
+                    _leftWandPosSpring.Snap(state.WorldPos);
+                    _leftWandRotSpring.Snap(state.WorldRot);
+                }
+                renderPos = state.WorldPos;
+                renderRot = state.WorldRot;
+            }
+            else if (state.Quality == CtrlTrackingQuality.Orientation3DOF && hasCache)
+            {
+                // Keep last known 3D position + live 3-DOF IMU rotation so user never loses controller
+                if (isRight)
+                {
+                    _cachedRightRot = state.WorldRot;
+                    _cachedRightTrackingRot = state.TrackingRot;
+                    _rightQuality = CtrlTrackingQuality.Orientation3DOF;
+                }
+                else
+                {
+                    _cachedLeftRot = state.WorldRot;
+                    _cachedLeftTrackingRot = state.TrackingRot;
+                    _leftQuality = CtrlTrackingQuality.Orientation3DOF;
+                }
+                renderPos = cachedPos;
+                renderRot = state.WorldRot;
+            }
+            else if (hasCache)
+            {
+                if (isRight) _rightQuality = CtrlTrackingQuality.Disconnected;
+                else _leftQuality = CtrlTrackingQuality.Disconnected;
+                renderPos = cachedPos;
+                renderRot = cachedRot;
+            }
+            else if (requireVisible && _vrCam != null)
+            {
+                Quaternion headYaw = Quaternion.Euler(0f, _vrCam.transform.eulerAngles.y, 0f);
+                renderPos = _vrCam.transform.position + headYaw * new Vector3(isRight ? 0.14f : -0.14f, -0.22f, 0.38f);
+                renderRot = headYaw;
+                q = CtrlTrackingQuality.Disconnected;
+            }
+            else
+            {
+                marker.gameObject.SetActive(false);
+                return;
+            }
+
+            if (!visible)
+            {
+                marker.gameObject.SetActive(false);
+                return;
+            }
+
+            if (!marker.gameObject.activeSelf)
+                marker.gameObject.SetActive(true);
+
+            marker.position = renderPos;
+            marker.rotation = renderRot;
+
+            if (_ctrlPingTimer > 0f)
+            {
+                float s = 1.0f + 0.45f * Mathf.Abs(Mathf.Sin(_ctrlPingTimer * 12f));
+                marker.localScale = Vector3.one * s;
+            }
+            else
+            {
+                marker.localScale = Vector3.one;
+            }
+
+            UpdateWandStatusColor(refs, q);
+        }
+
+        private static void UpdateWandStatusColor(WandVisualRefs refs, CtrlTrackingQuality q)
+        {
+            if (refs == null || refs.StatusObjects.Count == 0) return;
+
+            Color c;
+            if (q == CtrlTrackingQuality.Live6DOF)
+            {
+                c = refs.BaseColor;
+            }
+            else if (q == CtrlTrackingQuality.Orientation3DOF)
+            {
+                float pulse = 0.65f + 0.35f * Mathf.Sin(Time.unscaledTime * 10f);
+                c = new Color(1.0f * pulse, 0.88f * pulse, 0.12f);
+            }
+            else
+            {
+                c = new Color(0.95f, 0.22f, 0.22f);
+            }
+
+            for (int i = 0; i < refs.StatusObjects.Count; i++)
+            {
+                SetMaterialColor(refs.StatusObjects[i], c);
+            }
+        }
+
         /// <summary>
-        /// Force-calls (re-polls and immediately snaps) both VR controller poses relative to the HMD,
-        /// eliminating spring overshoot or stale tracking. If a controller is still asleep/occluded,
-        /// places a visible fallback reference marker in front of the user and triggers a 1.6s ping pulse.
+        /// Re-polls OpenXR controller devices immediately and flashes the locator pulse.
+        /// Note: Live6DOF controllers now render 1:1 on every frame &amp; BeforeRender automatically.
         /// </summary>
         public void ForceCallControllerPosition()
         {
@@ -336,73 +536,27 @@ namespace PsychophysicsVR.Tracking
             ControllerState right = ReadControllerState(isLeft: false);
             ControllerState left = ReadControllerState(isLeft: true);
 
-            Quaternion headYaw = _vrCam != null ? Quaternion.Euler(0f, _vrCam.transform.eulerAngles.y, 0f) : Quaternion.identity;
-            Vector3 headPos = _vrCam != null ? _vrCam.transform.position : Vector3.zero;
-
-            if (right.Tracked)
-            {
-                _hasCachedRight = true;
-                _cachedRightPos = right.WorldPos;
-                _cachedRightRot = right.WorldRot;
-                _rightWandPosSpring.Snap(right.WorldPos);
-                _rightWandRotSpring.Snap(right.WorldRot);
-            }
-            else if (!_hasCachedRight && _vrCam != null)
-            {
-                _hasCachedRight = true;
-                _cachedRightPos = headPos + headYaw * new Vector3(0.16f, -0.22f, 0.42f);
-                _cachedRightRot = headYaw;
-                _rightWandPosSpring.Snap(_cachedRightPos);
-                _rightWandRotSpring.Snap(_cachedRightRot);
-            }
-            else if (_hasCachedRight)
-            {
-                _rightWandPosSpring.Snap(_cachedRightPos);
-                _rightWandRotSpring.Snap(_cachedRightRot);
-            }
-
-            if (left.Tracked)
-            {
-                _hasCachedLeft = true;
-                _cachedLeftPos = left.WorldPos;
-                _cachedLeftRot = left.WorldRot;
-                _leftWandPosSpring.Snap(left.WorldPos);
-                _leftWandRotSpring.Snap(left.WorldRot);
-            }
-            else if (!_hasCachedLeft && _vrCam != null)
-            {
-                _hasCachedLeft = true;
-                _cachedLeftPos = headPos + headYaw * new Vector3(-0.16f, -0.22f, 0.42f);
-                _cachedLeftRot = headYaw;
-                _leftWandPosSpring.Snap(_cachedLeftPos);
-                _leftWandRotSpring.Snap(_cachedLeftRot);
-            }
-            else if (_hasCachedLeft)
-            {
-                _leftWandPosSpring.Snap(_cachedLeftPos);
-                _leftWandRotSpring.Snap(_cachedLeftRot);
-            }
-
-            if (_rightCtrlMarker != null && _hasCachedRight)
-            {
-                _rightCtrlMarker.position = _cachedRightPos;
-                _rightCtrlMarker.rotation = _cachedRightRot;
-            }
-            if (_leftCtrlMarker != null && _hasCachedLeft)
-            {
-                _leftCtrlMarker.position = _cachedLeftPos;
-                _leftCtrlMarker.rotation = _cachedLeftRot;
-            }
+            ApplyLiveControllerRenderState(right, isRight: true, visible: true, requireVisible: true);
+            ApplyLiveControllerRenderState(left, isLeft: false, visible: true, requireVisible: true);
 
             _ctrlPingTimer = 1.6f;
-            if (right.Tracked && left.Tracked)
-                _ctrlPingStatusMsg = "PING: Both Controllers Snapped!";
-            else if (right.Tracked)
-                _ctrlPingStatusMsg = "PING: Right Ctrl Snapped (Left Cached)";
-            else if (left.Tracked)
-                _ctrlPingStatusMsg = "PING: Left Ctrl Snapped (Right Cached)";
+            if (right.IsLive6DOF && left.IsLive6DOF)
+                _ctrlPingStatusMsg = "6-DOF Locked: Both Controllers Active!";
+            else if (right.IsLive6DOF)
+                _ctrlPingStatusMsg = "6-DOF Locked: Right Ctrl Active (Left=" + left.Quality + ")";
+            else if (left.IsLive6DOF)
+                _ctrlPingStatusMsg = "6-DOF Locked: Left Ctrl Active (Right=" + right.Quality + ")";
             else
-                _ctrlPingStatusMsg = "PING: No Live OpenXR Ctrl — Reference Placed!";
+                _ctrlPingStatusMsg = "Controllers " + right.Quality + "/" + left.Quality + " — hold in HMD view & press Trigger";
+        }
+
+        public void RecenterGuidedArenaInFrontOfUser()
+        {
+            if (_vrCam == null) return;
+            _guidedArenaOriginPos = _vrCam.transform.position;
+            _guidedArenaHeadYaw = Quaternion.Euler(0f, _vrCam.transform.eulerAngles.y, 0f);
+            _recenterFlashTimer = 1.2f;
+            UpdateGuidedPathPreviewLines();
         }
 
         public void ToggleVRDashboard()
@@ -430,11 +584,10 @@ namespace PsychophysicsVR.Tracking
             _stopTransitionTimer = 0f;
             _stopHoldTimer = 0f;
             _orbHoldStartTimer = 0f;
+            _recenterFlashTimer = 0f;
             _manualForceCaptureActive = false;
 
             _recordedSamples.Clear();
-            _recordedRightOrbPositions.Clear();
-            _recordedLeftOrbPositions.Clear();
             _rightCtrlTravelDuringPath = 0f;
             _leftCtrlTravelDuringPath = 0f;
             _hasPrevSampleRightCtrl = false;
@@ -455,8 +608,6 @@ namespace PsychophysicsVR.Tracking
         {
             _guidedState = GuidedCalibState.Idle;
             _recordedSamples.Clear();
-            _recordedRightOrbPositions.Clear();
-            _recordedLeftOrbPositions.Clear();
             if (_guidedArenaRoot != null) _guidedArenaRoot.SetActive(false);
             if (_rightTetherLine != null) _rightTetherLine.enabled = false;
             if (_leftTetherLine != null) _leftTetherLine.enabled = false;
@@ -496,21 +647,19 @@ namespace PsychophysicsVR.Tracking
 
             float dt = Mathf.Max(Time.unscaledDeltaTime, 0.001f);
 
-            if (right.Tracked)
+            if (right.IsLive6DOF)
             {
                 bool largeJump = !_hasCachedRight || Vector3.Distance(right.WorldPos, _cachedRightPos) > 0.20f;
                 _hasCachedRight = true;
                 _cachedRightPos = right.WorldPos;
                 _cachedRightRot = right.WorldRot;
+                _cachedRightTrackingPos = right.TrackingPos;
+                _cachedRightTrackingRot = right.TrackingRot;
+                _rightQuality = CtrlTrackingQuality.Live6DOF;
                 if (largeJump)
                 {
                     _rightWandPosSpring.Snap(right.WorldPos);
                     _rightWandRotSpring.Snap(right.WorldRot);
-                    if (_rightCtrlMarker != null)
-                    {
-                        _rightCtrlMarker.position = right.WorldPos;
-                        _rightCtrlMarker.rotation = right.WorldRot;
-                    }
                 }
                 if (_hasPrevRawRight)
                 {
@@ -520,26 +669,32 @@ namespace PsychophysicsVR.Tracking
                 _prevRawRightPos = right.WorldPos;
                 _hasPrevRawRight = true;
             }
+            else if (right.Quality == CtrlTrackingQuality.Orientation3DOF && _hasCachedRight)
+            {
+                _cachedRightRot = right.WorldRot;
+                _cachedRightTrackingRot = right.TrackingRot;
+                _rightQuality = CtrlTrackingQuality.Orientation3DOF;
+                _rightCtrlSpeed = 0f;
+            }
             else
             {
+                _rightQuality = CtrlTrackingQuality.Disconnected;
                 _rightCtrlSpeed *= 0.85f;
             }
 
-            if (left.Tracked)
+            if (left.IsLive6DOF)
             {
                 bool largeJump = !_hasCachedLeft || Vector3.Distance(left.WorldPos, _cachedLeftPos) > 0.20f;
                 _hasCachedLeft = true;
                 _cachedLeftPos = left.WorldPos;
                 _cachedLeftRot = left.WorldRot;
+                _cachedLeftTrackingPos = left.TrackingPos;
+                _cachedLeftTrackingRot = left.TrackingRot;
+                _leftQuality = CtrlTrackingQuality.Live6DOF;
                 if (largeJump)
                 {
                     _leftWandPosSpring.Snap(left.WorldPos);
                     _leftWandRotSpring.Snap(left.WorldRot);
-                    if (_leftCtrlMarker != null)
-                    {
-                        _leftCtrlMarker.position = left.WorldPos;
-                        _leftCtrlMarker.rotation = left.WorldRot;
-                    }
                 }
                 if (_hasPrevRawLeft)
                 {
@@ -549,8 +704,16 @@ namespace PsychophysicsVR.Tracking
                 _prevRawLeftPos = left.WorldPos;
                 _hasPrevRawLeft = true;
             }
+            else if (left.Quality == CtrlTrackingQuality.Orientation3DOF && _hasCachedLeft)
+            {
+                _cachedLeftRot = left.WorldRot;
+                _cachedLeftTrackingRot = left.TrackingRot;
+                _leftQuality = CtrlTrackingQuality.Orientation3DOF;
+                _leftCtrlSpeed = 0f;
+            }
             else
             {
+                _leftQuality = CtrlTrackingQuality.Disconnected;
                 _leftCtrlSpeed *= 0.85f;
             }
 
@@ -560,14 +723,18 @@ namespace PsychophysicsVR.Tracking
             bool secJustPressed = (right.Secondary && !_prevRSecondary) || (left.Secondary && !_prevLSecondary);
             bool rTrigJustPressed = right.Trigger && !_prevRTrigger;
             bool lTrigJustPressed = left.Trigger && !_prevLTrigger;
+            bool stickClickJustPressed = (right.StickClick && !_prevRStickClick) || (left.StickClick && !_prevLStickClick);
+            bool gripJustPressed = (right.Grip && !_prevRGrip) || (left.Grip && !_prevLGrip);
 
-            // --- Handle Guided 4-Stop Move & Hold Calibration Routine if active ---
+            // --- Handle Guided 5-Stop Move & Hold Extrinsic Calibration Routine if active ---
             if (_guidedState != GuidedCalibState.Idle)
             {
+                bool recenterPressed = stickClickJustPressed || (gripJustPressed && !right.Trigger && !left.Trigger);
                 UpdateGuidedCalibrationRoutine(
                     right, left,
                     primJustPressed || rTrigJustPressed || lTrigJustPressed || WasSpacePressedThisFrame(),
-                    secJustPressed
+                    secJustPressed,
+                    recenterPressed
                 );
 
                 _prevRPrimary = right.Primary;
@@ -578,16 +745,14 @@ namespace PsychophysicsVR.Tracking
                 _prevLGrip = left.Grip;
                 _prevRTrigger = right.Trigger;
                 _prevLTrigger = left.Trigger;
+                _prevRStickClick = right.StickClick;
+                _prevLStickClick = left.StickClick;
                 return;
             }
 
-            // Update normal-mode smooth controller wands
-            UpdateControllerMarker(_rightCtrlMarker, isRight: true, right.Tracked || _hasCachedRight,
-                right.Tracked ? right.WorldPos : _cachedRightPos,
-                right.Tracked ? right.WorldRot : _cachedRightRot);
-            UpdateControllerMarker(_leftCtrlMarker, isRight: false, left.Tracked || _hasCachedLeft,
-                left.Tracked ? left.WorldPos : _cachedLeftPos,
-                left.Tracked ? left.WorldRot : _cachedLeftRot);
+            // Priority 1: Render controllers directly in world space (never hide active controllers)
+            ApplyLiveControllerRenderState(right, isRight: true, right.Tracked || _hasCachedRight, requireVisible: false);
+            ApplyLiveControllerRenderState(left, isRight: false, left.Tracked || _hasCachedLeft, requireVisible: false);
 
             if (primJustPressed)
             {
@@ -599,13 +764,13 @@ namespace PsychophysicsVR.Tracking
                 controller?.CycleVisualStyle();
             }
 
-            if (right.Grip && rTrigJustPressed && (right.Tracked || _hasCachedRight) && controller != null)
+            if (right.Grip && rTrigJustPressed && (right.IsLive6DOF || _hasCachedRight) && controller != null)
             {
-                controller.CalibrateToVRController(right.Tracked ? right.WorldPos : _cachedRightPos, right.Tracked ? right.WorldRot : _cachedRightRot, isLeftController: false);
+                controller.CalibrateToVRController(right.IsLive6DOF ? right.WorldPos : _cachedRightPos, right.IsLive6DOF ? right.WorldRot : _cachedRightRot, isLeftController: false);
             }
-            else if (left.Grip && lTrigJustPressed && (left.Tracked || _hasCachedLeft) && controller != null)
+            else if (left.Grip && lTrigJustPressed && (left.IsLive6DOF || _hasCachedLeft) && controller != null)
             {
-                controller.CalibrateToVRController(left.Tracked ? left.WorldPos : _cachedLeftPos, left.Tracked ? left.WorldRot : _cachedLeftRot, isLeftController: true);
+                controller.CalibrateToVRController(left.IsLive6DOF ? left.WorldPos : _cachedLeftPos, left.IsLive6DOF ? left.WorldRot : _cachedLeftRot, isLeftController: true);
             }
             else if ((right.Grip && !_prevRGrip && !right.Trigger) || (left.Grip && !_prevLGrip && !left.Trigger))
             {
@@ -652,16 +817,23 @@ namespace PsychophysicsVR.Tracking
             _prevLGrip = left.Grip;
             _prevRTrigger = right.Trigger;
             _prevLTrigger = left.Trigger;
+            _prevRStickClick = right.StickClick;
+            _prevLStickClick = left.StickClick;
         }
 
         private void UpdateGuidedCalibrationRoutine(
             ControllerState right, ControllerState left,
-            bool actionPressed, bool cancelPressed)
+            bool actionPressed, bool cancelPressed, bool recenterPressed)
         {
             if (cancelPressed)
             {
                 CancelGuidedCalibration();
                 return;
+            }
+
+            if (recenterPressed)
+            {
+                RecenterGuidedArenaInFrontOfUser();
             }
 
             ActiveArmMode mode = controller != null ? controller.activeArmMode : ActiveArmMode.RightArmOnly;
@@ -673,26 +845,28 @@ namespace PsychophysicsVR.Tracking
             _rightPathPreviewLine.enabled = needRight;
             _leftPathPreviewLine.enabled = needLeft;
 
-            bool rHasCtrl = right.Tracked || _hasCachedRight;
-            bool lHasCtrl = left.Tracked || _hasCachedLeft;
+            // Priority: Always keep active controller crosshair visible (1:1 Live 6-DOF, Yellow 3-DOF, Red Disconnected)
+            ApplyLiveControllerRenderState(right, isRight: true, needRight, requireVisible: true);
+            ApplyLiveControllerRenderState(left, isLeft: false, needLeft, requireVisible: true);
 
-            Vector3 rMarkerPos = right.Tracked ? right.WorldPos : (_hasCachedRight ? _cachedRightPos : (receiver != null && receiver.HasValidTracking ? receiver.WristPos : _guidedArenaOriginPos + _guidedArenaHeadYaw * GetGuidedStopLocalPosition(0, true)));
-            Quaternion rMarkerRot = right.Tracked ? right.WorldRot : (_hasCachedRight ? _cachedRightRot : Quaternion.identity);
+            Vector3 rMarkerPos = _rightCtrlMarker != null ? _rightCtrlMarker.position : _cachedRightPos;
+            Quaternion rMarkerRot = _rightCtrlMarker != null ? _rightCtrlMarker.rotation : _cachedRightRot;
+            Vector3 lMarkerPos = _leftCtrlMarker != null ? _leftCtrlMarker.position : _cachedLeftPos;
+            Quaternion lMarkerRot = _leftCtrlMarker != null ? _leftCtrlMarker.rotation : _cachedLeftRot;
 
-            Vector3 lMarkerPos = left.Tracked ? left.WorldPos : (_hasCachedLeft ? _cachedLeftPos : (receiver != null && receiver.HasValidTracking ? receiver.LeftWristPos : _guidedArenaOriginPos + _guidedArenaHeadYaw * GetGuidedStopLocalPosition(0, false)));
-            Quaternion lMarkerRot = left.Tracked ? left.WorldRot : (_hasCachedLeft ? _cachedLeftRot : Quaternion.identity);
-
-            // Smoothly interpolate the 3D controller wands so even 15 Hz laptop tracking glides smoothly
-            UpdateControllerMarker(_rightCtrlMarker, isRight: true, needRight, rMarkerPos, rMarkerRot);
-            UpdateControllerMarker(_leftCtrlMarker, isRight: false, needLeft, lMarkerPos, lMarkerRot);
+            bool rLive6DOF = right.IsLive6DOF;
+            bool lLive6DOF = left.IsLive6DOF;
+            bool ctrls6DOFReady = (!needRight || rLive6DOF) && (!needLeft || lLive6DOF);
 
             if (_guidedBannerText != null)
             {
-                _guidedBannerText.transform.position = _guidedArenaOriginPos + _guidedArenaHeadYaw * new Vector3(0f, 0.23f, 0.65f);
+                _guidedBannerText.transform.position = _guidedArenaOriginPos + _guidedArenaHeadYaw * new Vector3(0f, 0.25f, 0.66f);
                 _guidedBannerText.transform.rotation = _guidedArenaHeadYaw;
             }
 
-            // --- STATE 1: WAITING TO START AT STOP 1/4 ---
+            string recenterNote = _recenterFlashTimer > 0f ? "  [RECENTERED!]" : "";
+
+            // --- STATE 1: WAITING TO START AT STOP 1/5 ---
             if (_guidedState == GuidedCalibState.WaitingForUserStart)
             {
                 Vector3 rStartWorld = _guidedArenaOriginPos + _guidedArenaHeadYaw * GetGuidedStopLocalPosition(0, isRight: true);
@@ -702,43 +876,43 @@ namespace PsychophysicsVR.Tracking
                 _rightTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
                 _leftTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
 
-                bool rInside = !needRight || Vector3.Distance(rMarkerPos, rStartWorld) < TargetCaptureRadius;
-                bool lInside = !needLeft || Vector3.Distance(lMarkerPos, lStartWorld) < TargetCaptureRadius;
+                bool rInside = !needRight || (rLive6DOF && Vector3.Distance(rMarkerPos, rStartWorld) < TargetCaptureRadius);
+                bool lInside = !needLeft || (lLive6DOF && Vector3.Distance(lMarkerPos, lStartWorld) < TargetCaptureRadius);
 
                 SetMaterialColor(_rightTargetOrb.gameObject, rInside ? Color.green : Color.cyan);
                 SetMaterialColor(_leftTargetOrb.gameObject, lInside ? Color.green : new Color(1f, 0.72f, 0.15f));
 
-                UpdateTetherLine(_rightTetherLine, needRight, _rightCtrlMarker.position, rStartWorld, rInside);
-                UpdateTetherLine(_leftTetherLine, needLeft, _leftCtrlMarker.position, lStartWorld, lInside);
+                UpdateTetherLine(_rightTetherLine, needRight, rMarkerPos, rStartWorld, rInside);
+                UpdateTetherLine(_leftTetherLine, needLeft, lMarkerPos, lStartWorld, lInside);
 
-                if (rInside && lInside)
+                if (ctrls6DOFReady && rInside && lInside)
                     _orbHoldStartTimer += Time.unscaledDeltaTime;
                 else
                     _orbHoldStartTimer = 0f;
 
                 string armPrompt = mode == ActiveArmMode.BothArms
-                    ? "BOTH Controllers / Hands"
-                    : (mode == ActiveArmMode.LeftArmOnly ? "LEFT Controller / Hand" : "RIGHT Controller / Hand");
+                    ? "BOTH Controller Crosshairs"
+                    : (mode == ActiveArmMode.LeftArmOnly ? "LEFT Controller Crosshair" : "RIGHT Controller Crosshair");
 
-                string holdHint = _orbHoldStartTimer > 0.1f
-                    ? $"Ready! Starting Stop 1/4 in {Mathf.Max(0f, 1.2f - _orbHoldStartTimer):F1}s"
-                    : "Place tip inside 2.8cm Orb(s) OR press [A / X / Trigger / Space] to start!";
+                string statusBadge = ctrls6DOFReady
+                    ? "6-DOF OPTICAL LOCKED"
+                    : $"TRACKING ALERT (R={_rightQuality}, L={_leftQuality}) — Hold controllers in HMD view";
 
-                string sourceBadge = (rHasCtrl || lHasCtrl)
-                    ? "6-DOF Controller Active"
-                    : "Camera-Hand Mode (No VR Ctrl detected)";
+                string holdHint = !ctrls6DOFReady
+                    ? "Bring controller(s) forward so headset sees them cleanly (Cyan/Orange)."
+                    : (_orbHoldStartTimer > 0.1f
+                        ? $"Locked on Stop 1/{TotalStops}! Starting in {Mathf.Max(0f, 1.1f - _orbHoldStartTimer):F1}s"
+                        : "Place crosshair in 2.8cm Orb OR pull [Trigger / A / X]!");
 
-                _guidedBannerText.text = $"4-STOP MOVE & HOLD CALIBRATION ({sourceBadge})\nHold {armPrompt} at Stop 1/4\n{holdHint}\n([F] Force-Call Ctrl  |  [B/Y] or [Tab] Cancel)";
+                _guidedBannerText.text = $"5-STOP 6-DOF EXTRINSIC CALIBRATION ({statusBadge}){recenterNote}\nAlign {armPrompt} at Stop 1/{TotalStops}\n{holdHint}\n[Grip / Stick-Click] Recenter Orbs  |  [B / Y] Cancel";
 
-                if (actionPressed || _orbHoldStartTimer >= 1.2f)
+                if (ctrls6DOFReady && (actionPressed || _orbHoldStartTimer >= 1.1f))
                 {
                     _guidedState = GuidedCalibState.HoldingAtStop;
                     _currentStopIndex = 0;
                     _stopHoldTimer = 0f;
                     _manualForceCaptureActive = false;
                     _recordedSamples.Clear();
-                    _recordedRightOrbPositions.Clear();
-                    _recordedLeftOrbPositions.Clear();
                     _rightCtrlTravelDuringPath = 0f;
                     _leftCtrlTravelDuringPath = 0f;
                     _hasPrevSampleRightCtrl = false;
@@ -773,10 +947,10 @@ namespace PsychophysicsVR.Tracking
                 SetMaterialColor(_rightTargetOrb.gameObject, Color.cyan);
                 SetMaterialColor(_leftTargetOrb.gameObject, new Color(1f, 0.72f, 0.15f));
 
-                UpdateTetherLine(_rightTetherLine, needRight, _rightCtrlMarker.position, rPos, false);
-                UpdateTetherLine(_leftTetherLine, needLeft, _leftCtrlMarker.position, lPos, false);
+                UpdateTetherLine(_rightTetherLine, needRight, rMarkerPos, rPos, false);
+                UpdateTetherLine(_leftTetherLine, needLeft, lMarkerPos, lPos, false);
 
-                _guidedBannerText.text = $"Moving to Stop {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}\nFollow the orb smoothly and hold steady once it stops...";
+                _guidedBannerText.text = $"Moving to Stop {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}{recenterNote}\nFollow smoothly — [Grip / Stick-Click] to Recenter";
 
                 if (_stopTransitionTimer >= StopGlideDuration)
                 {
@@ -795,15 +969,14 @@ namespace PsychophysicsVR.Tracking
                 _rightTargetOrb.position = rTargetWorld;
                 _leftTargetOrb.position = lTargetWorld;
 
-                // Track controller total travel across stops
-                if (needRight && rHasCtrl)
+                if (needRight && rLive6DOF)
                 {
                     if (_hasPrevSampleRightCtrl)
                         _rightCtrlTravelDuringPath += Vector3.Distance(rMarkerPos, _prevSampleRightCtrlPos);
                     _prevSampleRightCtrlPos = rMarkerPos;
                     _hasPrevSampleRightCtrl = true;
                 }
-                if (needLeft && lHasCtrl)
+                if (needLeft && lLive6DOF)
                 {
                     if (_hasPrevSampleLeftCtrl)
                         _leftCtrlTravelDuringPath += Vector3.Distance(lMarkerPos, _prevSampleLeftCtrlPos);
@@ -811,19 +984,39 @@ namespace PsychophysicsVR.Tracking
                     _hasPrevSampleLeftCtrl = true;
                 }
 
-                if (actionPressed)
+                if (actionPressed && ctrls6DOFReady)
                 {
                     _manualForceCaptureActive = true;
                 }
 
-                bool rInside = !needRight || Vector3.Distance(rMarkerPos, rTargetWorld) < TargetCaptureRadius;
-                bool lInside = !needLeft || Vector3.Distance(lMarkerPos, lTargetWorld) < TargetCaptureRadius;
-                bool rSteady = !needRight || !rHasCtrl || (_rightCtrlSpeed < 0.25f);
-                bool lSteady = !needLeft || !lHasCtrl || (_leftCtrlSpeed < 0.25f);
+                bool camRightOk = !needRight || (receiver != null && receiver.trackingConfidence > 0.45f);
+                bool camLeftOk = !needLeft || (receiver != null && receiver.leftTrackingConfidence > 0.45f);
+                bool camReady = camRightOk && camLeftOk;
 
-                bool readyToCapture = (_manualForceCaptureActive || (rInside && lInside && rSteady && lSteady));
+                bool rInside = !needRight || (rLive6DOF && Vector3.Distance(rMarkerPos, rTargetWorld) < TargetCaptureRadius);
+                bool lInside = !needLeft || (lLive6DOF && Vector3.Distance(lMarkerPos, lTargetWorld) < TargetCaptureRadius);
+                bool rSteady = !needRight || (_rightCtrlSpeed < 0.20f);
+                bool lSteady = !needLeft || (_leftCtrlSpeed < 0.20f);
 
-                if (readyToCapture)
+                bool readyToCapture = ctrls6DOFReady && camReady && (_manualForceCaptureActive || (rInside && lInside && rSteady && lSteady));
+
+                if (!ctrls6DOFReady)
+                {
+                    _rightTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
+                    _leftTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
+                    SetMaterialColor(_rightTargetOrb.gameObject, new Color(1f, 0.3f, 0.2f));
+                    SetMaterialColor(_leftTargetOrb.gameObject, new Color(1f, 0.3f, 0.2f));
+                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)} [PAUSED — 3-DOF / LOST LOCK]\nBring controller into headset view until Cyan/Orange returns!\n[Grip / Stick-Click] Recenter Orbs  |  [B / Y] Cancel";
+                }
+                else if (!camReady)
+                {
+                    _rightTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
+                    _leftTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
+                    SetMaterialColor(_rightTargetOrb.gameObject, Color.yellow);
+                    SetMaterialColor(_leftTargetOrb.gameObject, Color.yellow);
+                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)} [PAUSED — D455C CAMERA LOST ARM]\nEnsure your arm is clearly visible to the D455C camera!\n[Grip / Stick-Click] Recenter Orbs  |  [B / Y] Cancel";
+                }
+                else if (readyToCapture)
                 {
                     _stopHoldTimer += Time.unscaledDeltaTime;
                     float prog = Mathf.Clamp01(_stopHoldTimer / StopHoldDuration);
@@ -834,49 +1027,53 @@ namespace PsychophysicsVR.Tracking
                     SetMaterialColor(_rightTargetOrb.gameObject, Color.green);
                     SetMaterialColor(_leftTargetOrb.gameObject, Color.green);
 
-                    // Record crisp, zero-velocity calibration sample!
-                    if (_vrCam != null && receiver != null)
+                    // Discard first 0.25s settle period, then record ultra-clean 6-DOF + D455C pairs
+                    if (_stopHoldTimer >= SettleDiscardSeconds && _vrCam != null && receiver != null)
                     {
                         Quaternion curHeadYaw = Quaternion.Euler(0f, _vrCam.transform.eulerAngles.y, 0f);
-                        _recordedRightOrbPositions.Add(rTargetWorld);
-                        _recordedLeftOrbPositions.Add(lTargetWorld);
-
                         _recordedSamples.Add(new TrajectoryCalibSample
                         {
+                            StopIndex = _currentStopIndex,
                             Timestamp = Time.unscaledTime,
                             HeadPos = _vrCam.transform.position,
                             HeadYawRot = curHeadYaw,
-                            HasRight = needRight && receiver.trackingConfidence > 0.30f,
+                            HasRight = needRight && receiver.trackingConfidence > 0.45f,
                             RightCamRelWrist = receiver.LocalShoulderToWrist,
-                            RightCtrlWorldPos = rHasCtrl ? rMarkerPos : rTargetWorld,
-                            RightCtrlWorldRot = rHasCtrl ? rMarkerRot : Quaternion.identity,
+                            RightCamPalmPos = receiver.CamRightPalmPos,
+                            RightCtrlWorldPos = rMarkerPos,
+                            RightCtrlWorldRot = rMarkerRot,
+                            RightCtrlTrackingPos = right.TrackingPos,
+                            RightCtrlLive6DOF = right.IsLive6DOF,
                             RightConfidence = receiver.trackingConfidence,
-                            HasLeft = needLeft && receiver.leftTrackingConfidence > 0.30f,
+                            HasLeft = needLeft && receiver.leftTrackingConfidence > 0.45f,
                             LeftCamRelWrist = receiver.LocalLeftShoulderToWrist,
-                            LeftCtrlWorldPos = lHasCtrl ? lMarkerPos : lTargetWorld,
-                            LeftCtrlWorldRot = lHasCtrl ? lMarkerRot : Quaternion.identity,
+                            LeftCamPalmPos = receiver.CamLeftPalmPos,
+                            LeftCtrlWorldPos = lMarkerPos,
+                            LeftCtrlWorldRot = lMarkerRot,
+                            LeftCtrlTrackingPos = left.TrackingPos,
+                            LeftCtrlLive6DOF = left.IsLive6DOF,
                             LeftConfidence = receiver.leftTrackingConfidence
                         });
                     }
 
                     int filled = Mathf.Clamp(Mathf.RoundToInt(prog * 5f), 0, 5);
                     string bar = new string('●', filled) + new string('○', 5 - filled);
-                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}\nHOLD STEADY!  [{bar} {prog * 100f:F0}%]";
+                    string phaseTxt = _stopHoldTimer < SettleDiscardSeconds ? "SETTLING..." : "SAMPLING STEADY!";
+                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}\n{phaseTxt}  [{bar} {prog * 100f:F0}%]";
                 }
                 else
                 {
-                    // Gently decay hold timer if user moves out before finishing
                     _stopHoldTimer = Mathf.Max(0f, _stopHoldTimer - Time.unscaledDeltaTime * 2f);
                     _rightTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
                     _leftTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
                     SetMaterialColor(_rightTargetOrb.gameObject, rInside ? Color.green : Color.cyan);
                     SetMaterialColor(_leftTargetOrb.gameObject, lInside ? Color.green : new Color(1f, 0.72f, 0.15f));
 
-                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}\nMove tip inside 2.8cm Orb(s) and hold steady\n([Trigger / A / X / Space] Capture  |  [F] Force-Call Ctrl)";
+                    _guidedBannerText.text = $"STOP {_currentStopIndex + 1}/{TotalStops}: {GetStopName(_currentStopIndex)}{recenterNote}\nPlace crosshair inside 2.8cm Orb & hold steady\n([Trigger / A / X] Capture Here  |  [Grip / Stick-Click] Recenter)";
                 }
 
-                UpdateTetherLine(_rightTetherLine, needRight, _rightCtrlMarker.position, rTargetWorld, rInside && rSteady);
-                UpdateTetherLine(_leftTetherLine, needLeft, _leftCtrlMarker.position, lTargetWorld, lInside && lSteady);
+                UpdateTetherLine(_rightTetherLine, needRight, rMarkerPos, rTargetWorld, rInside && rSteady && rLive6DOF);
+                UpdateTetherLine(_leftTetherLine, needLeft, lMarkerPos, lTargetWorld, lInside && lSteady && lLive6DOF);
 
                 if (_stopHoldTimer >= StopHoldDuration)
                 {
@@ -890,19 +1087,6 @@ namespace PsychophysicsVR.Tracking
                     }
                     else
                     {
-                        // All 4 non-coplanar stops complete! Solve 3D Procrustes alignment!
-                        bool ctrlActuallyMoved = (_rightCtrlTravelDuringPath > 0.08f) || (_leftCtrlTravelDuringPath > 0.08f);
-                        if (!ctrlActuallyMoved && _recordedSamples.Count == _recordedRightOrbPositions.Count)
-                        {
-                            for (int i = 0; i < _recordedSamples.Count; i++)
-                            {
-                                TrajectoryCalibSample s = _recordedSamples[i];
-                                s.RightCtrlWorldPos = _recordedRightOrbPositions[i];
-                                s.LeftCtrlWorldPos = _recordedLeftOrbPositions[i];
-                                _recordedSamples[i] = s;
-                            }
-                        }
-
                         _guidedState = GuidedCalibState.Idle;
                         _guidedArenaRoot.SetActive(false);
                         if (_rightTetherLine != null) _rightTetherLine.enabled = false;
@@ -933,18 +1117,19 @@ namespace PsychophysicsVR.Tracking
         }
 
         /// <summary>
-        /// 4 Non-Coplanar 3D Tetrahedron Stops kept comfortably inside the Pimax optical camera sweet spot
-        /// and the RealSense D455C field of view. Works symmetrically for Right, Left, and Both Arms!
+        /// 5 Non-Coplanar 3D Calibration Stops well-distributed across X, Y, and Z depth inside
+        /// both the Pimax HMD optical sweet spot and D455C camera FOV.
         /// </summary>
         private static Vector3 GetGuidedStopLocalPosition(int stopIdx, bool isRight)
         {
             float s = isRight ? 1f : -1f;
             switch (stopIdx)
             {
-                case 0: return new Vector3(0.09f * s, -0.16f, 0.38f); // Stop 1: Center Chest Neutral
-                case 1: return new Vector3(0.13f * s, -0.12f, 0.52f); // Stop 2: Forward Depth Reach (+Z)
-                case 2: return new Vector3(0.24f * s, 0.01f, 0.43f);  // Stop 3: Upper Outward Corner (+Y, +-X)
-                default: return new Vector3(0.08f * s, -0.25f, 0.40f);// Stop 4: Lower Inward Rest (-Y)
+                case 0: return new Vector3(0.12f * s, -0.18f, 0.38f); // Stop 1: Center Chest Neutral
+                case 1: return new Vector3(0.14f * s, -0.15f, 0.56f); // Stop 2: Forward Depth Reach (+Z)
+                case 2: return new Vector3(0.28f * s, -0.02f, 0.44f); // Stop 3: Upper Outward Corner (+X, +Y)
+                case 3: return new Vector3(0.05f * s, -0.30f, 0.40f); // Stop 4: Lower Inward Rest (-X, -Y)
+                default: return new Vector3(0.26f * s, -0.22f, 0.52f);// Stop 5: Outer Mid-Depth Check (+X, +Z)
             }
         }
 
@@ -955,7 +1140,8 @@ namespace PsychophysicsVR.Tracking
                 case 0: return "Center Chest Neutral";
                 case 1: return "Forward Depth Reach";
                 case 2: return "Upper Outward Corner";
-                default: return "Lower Inward Rest";
+                case 3: return "Lower Inward Rest";
+                default: return "Outer Mid-Depth Check";
             }
         }
 
@@ -1109,62 +1295,37 @@ namespace PsychophysicsVR.Tracking
         {
             ControllerState state = default;
 
-#if ENABLE_INPUT_SYSTEM
-            HandInputActions actions = isLeft ? _leftActions : _rightActions;
-            if (actions != null)
-            {
-                Vector3 actPos = actions.PosAction.ReadValue<Vector3>();
-                Quaternion actRot = actions.RotAction.ReadValue<Quaternion>();
-                if (actPos.sqrMagnitude < 0.0001f && actions.FallbackPosAction != null)
-                    actPos = actions.FallbackPosAction.ReadValue<Vector3>();
-                if (actRot.x == 0f && actRot.y == 0f && actRot.z == 0f && actRot.w == 0f && actions.FallbackRotAction != null)
-                    actRot = actions.FallbackRotAction.ReadValue<Quaternion>();
-                if (actRot.x == 0f && actRot.y == 0f && actRot.z == 0f && actRot.w == 0f)
-                    actRot = Quaternion.identity;
+            CtrlTrackingQuality bestQuality = CtrlTrackingQuality.Disconnected;
+            Vector3 bestLocalPos = Vector3.zero;
+            Quaternion bestLocalRot = Quaternion.identity;
 
-                if (actPos.sqrMagnitude > 0.0001f)
+            // --- Backend 1: Native UnityEngine.XR.InputTracking.GetNodeStates (matches TrackedPoseDriver) ---
+            XRNode targetNode = isLeft ? XRNode.LeftHand : XRNode.RightHand;
+            _xrNodeStates.Clear();
+            InputTracking.GetNodeStates(_xrNodeStates);
+            for (int i = 0; i < _xrNodeStates.Count; i++)
+            {
+                XRNodeState ns = _xrNodeStates[i];
+                if (ns.nodeType != targetNode) continue;
+
+                bool gotPos = ns.TryGetPosition(out Vector3 nsPos);
+                bool gotRot = ns.TryGetRotation(out Quaternion nsRot);
+                if (ns.tracked && gotPos && (gotRot || nsPos.sqrMagnitude > 0.00001f))
                 {
-                    state.Tracked = true;
-                    TransformLocalPoseToWorld(actPos, actRot, out state.WorldPos, out state.WorldRot);
-                    state.Primary = actions.PrimaryAction.IsPressed();
-                    state.Secondary = actions.SecondaryAction.IsPressed();
-                    state.Grip = actions.GripAction.IsPressed();
-                    state.Trigger = actions.TriggerAction.IsPressed();
-                    state.Stick = actions.StickAction.ReadValue<Vector2>();
-                    return state;
+                    bestQuality = CtrlTrackingQuality.Live6DOF;
+                    bestLocalPos = nsPos;
+                    bestLocalRot = gotRot ? nsRot : Quaternion.identity;
                 }
+                else if (gotRot && bestQuality < CtrlTrackingQuality.Orientation3DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Orientation3DOF;
+                    bestLocalRot = nsRot;
+                }
+                break;
             }
 
-            XRController xrCtrl = isLeft ? XRController.leftHand : XRController.rightHand;
-            if (xrCtrl != null && xrCtrl.added)
-            {
-                bool trackedCtrl = xrCtrl.isTracked != null && xrCtrl.isTracked.isPressed;
-                Vector3 localPos = xrCtrl.devicePosition != null ? xrCtrl.devicePosition.ReadValue() : Vector3.zero;
-                Quaternion localRot = xrCtrl.deviceRotation != null ? xrCtrl.deviceRotation.ReadValue() : Quaternion.identity;
-                if (localPos.sqrMagnitude < 0.0001f)
-                {
-                    Vector3Control ptrPos = xrCtrl.TryGetChildControl<Vector3Control>("pointerPosition");
-                    if (ptrPos != null) localPos = ptrPos.ReadValue();
-                }
-
-                if (trackedCtrl || localPos.sqrMagnitude > 0.0001f)
-                {
-                    state.Tracked = true;
-                    TransformLocalPoseToWorld(localPos, localRot, out state.WorldPos, out state.WorldRot);
-                    state.Primary = ReadInputSystemButton(xrCtrl, "primaryButton");
-                    state.Secondary = ReadInputSystemButton(xrCtrl, "secondaryButton");
-                    state.Grip = ReadInputSystemButton(xrCtrl, "gripPressed");
-                    state.Trigger = ReadInputSystemButton(xrCtrl, "triggerPressed");
-
-                    StickControl stickCtrl = xrCtrl.TryGetChildControl<StickControl>("thumbstick");
-                    if (stickCtrl != null) state.Stick = stickCtrl.ReadValue();
-                    return state;
-                }
-            }
-#endif
-
-            XRNode node = isLeft ? XRNode.LeftHand : XRNode.RightHand;
-            UnityEngine.XR.InputDevice dev = InputDevices.GetDeviceAtXRNode(node);
+            // --- Backend 2: Legacy/OpenXR InputDevices (trackingState + all button states) ---
+            UnityEngine.XR.InputDevice dev = InputDevices.GetDeviceAtXRNode(targetNode);
             if (!dev.isValid)
             {
                 InputDeviceCharacteristics sideChar = isLeft ? InputDeviceCharacteristics.Left : InputDeviceCharacteristics.Right;
@@ -1175,20 +1336,126 @@ namespace PsychophysicsVR.Tracking
 
             if (dev.isValid)
             {
-                bool hasTrackedFlag = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.isTracked, out bool isTracked);
-                bool hasPos = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out Vector3 localPos);
-                bool hasRot = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out Quaternion localRot);
+                state.Primary |= GetBoolUsage(dev, UnityEngine.XR.CommonUsages.primaryButton);
+                state.Secondary |= GetBoolUsage(dev, UnityEngine.XR.CommonUsages.secondaryButton);
+                state.Grip |= GetBoolUsage(dev, UnityEngine.XR.CommonUsages.gripButton);
+                state.Trigger |= GetBoolUsage(dev, UnityEngine.XR.CommonUsages.triggerButton);
+                state.StickClick |= GetBoolUsage(dev, UnityEngine.XR.CommonUsages.primary2DAxisClick);
 
-                if (hasPos && (!hasTrackedFlag || isTracked || localPos.sqrMagnitude > 0.0001f))
+                Vector2 devStick = GetVec2Usage(dev, UnityEngine.XR.CommonUsages.primary2DAxis);
+                if (devStick.sqrMagnitude > state.Stick.sqrMagnitude) state.Stick = devStick;
+
+                bool hasTs = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.trackingState, out InputTrackingState ts);
+                bool hasTrackedFlag = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.isTracked, out bool isTracked);
+                bool hasPos = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.devicePosition, out Vector3 devPos);
+                bool hasRot = dev.TryGetFeatureValue(UnityEngine.XR.CommonUsages.deviceRotation, out Quaternion devRot);
+
+                bool posLive = hasPos && (!hasTrackedFlag || isTracked) && (!hasTs || (ts & InputTrackingState.Position) != 0);
+                bool rotLive = hasRot && (!hasTrackedFlag || isTracked) && (!hasTs || (ts & InputTrackingState.Rotation) != 0);
+
+                if (posLive && bestQuality < CtrlTrackingQuality.Live6DOF)
                 {
-                    state.Tracked = true;
-                    TransformLocalPoseToWorld(localPos, hasRot ? localRot : Quaternion.identity, out state.WorldPos, out state.WorldRot);
-                    state.Primary = GetBoolUsage(dev, UnityEngine.XR.CommonUsages.primaryButton);
-                    state.Secondary = GetBoolUsage(dev, UnityEngine.XR.CommonUsages.secondaryButton);
-                    state.Grip = GetBoolUsage(dev, UnityEngine.XR.CommonUsages.gripButton);
-                    state.Trigger = GetBoolUsage(dev, UnityEngine.XR.CommonUsages.triggerButton);
-                    state.Stick = GetVec2Usage(dev, UnityEngine.XR.CommonUsages.primary2DAxis);
+                    bestQuality = CtrlTrackingQuality.Live6DOF;
+                    bestLocalPos = devPos;
+                    bestLocalRot = hasRot ? devRot : Quaternion.identity;
                 }
+                else if (rotLive && bestQuality < CtrlTrackingQuality.Orientation3DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Orientation3DOF;
+                    bestLocalRot = devRot;
+                }
+            }
+
+            // --- Backend 3: New Unity InputSystem OpenXR Actions & XRController ---
+#if ENABLE_INPUT_SYSTEM
+            HandInputActions actions = isLeft ? _leftActions : _rightActions;
+            if (actions != null)
+            {
+                state.Primary |= actions.PrimaryAction.IsPressed();
+                state.Secondary |= actions.SecondaryAction.IsPressed();
+                state.Grip |= actions.GripAction.IsPressed();
+                state.Trigger |= actions.TriggerAction.IsPressed();
+                state.StickClick |= actions.StickClickAction.IsPressed();
+
+                Vector2 actStick = actions.StickAction.ReadValue<Vector2>();
+                if (actStick.sqrMagnitude > state.Stick.sqrMagnitude) state.Stick = actStick;
+
+                Vector3 actPos = actions.PosAction.ReadValue<Vector3>();
+                if (actPos.sqrMagnitude < 0.0001f && actions.FallbackPosAction != null)
+                    actPos = actions.FallbackPosAction.ReadValue<Vector3>();
+
+                Quaternion actRot = actions.RotAction.ReadValue<Quaternion>();
+                if (actRot.x == 0f && actRot.y == 0f && actRot.z == 0f && actRot.w == 0f && actions.FallbackRotAction != null)
+                    actRot = actions.FallbackRotAction.ReadValue<Quaternion>();
+                if (actRot.x == 0f && actRot.y == 0f && actRot.z == 0f && actRot.w == 0f)
+                    actRot = Quaternion.identity;
+
+                bool actTracked = actions.IsTrackedAction != null && actions.IsTrackedAction.IsPressed();
+                int tsInt = actions.TrackingStateAction != null ? actions.TrackingStateAction.ReadValue<int>() : 0;
+                bool hasPosBit = (tsInt == 0 && actTracked) || ((tsInt & 1) != 0 && actTracked);
+                bool hasRotBit = (tsInt & 2) != 0 || (actRot != Quaternion.identity && actTracked);
+
+                if (hasPosBit && actPos.sqrMagnitude > 0.00001f && bestQuality < CtrlTrackingQuality.Live6DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Live6DOF;
+                    bestLocalPos = actPos;
+                    bestLocalRot = actRot;
+                }
+                else if (hasRotBit && bestQuality < CtrlTrackingQuality.Orientation3DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Orientation3DOF;
+                    bestLocalRot = actRot;
+                }
+            }
+
+            XRController xrCtrl = isLeft ? XRController.leftHand : XRController.rightHand;
+            if (xrCtrl != null && xrCtrl.added)
+            {
+                state.Primary |= ReadInputSystemButton(xrCtrl, "primaryButton");
+                state.Secondary |= ReadInputSystemButton(xrCtrl, "secondaryButton");
+                state.Grip |= ReadInputSystemButton(xrCtrl, "gripPressed");
+                state.Trigger |= ReadInputSystemButton(xrCtrl, "triggerPressed");
+                state.StickClick |= ReadInputSystemButton(xrCtrl, "thumbstickClicked");
+
+                StickControl stickCtrl = xrCtrl.TryGetChildControl<StickControl>("thumbstick");
+                if (stickCtrl != null)
+                {
+                    Vector2 cStick = stickCtrl.ReadValue();
+                    if (cStick.sqrMagnitude > state.Stick.sqrMagnitude) state.Stick = cStick;
+                }
+
+                bool trackedCtrl = xrCtrl.isTracked != null && xrCtrl.isTracked.isPressed;
+                IntegerControl tsCtrl = xrCtrl.TryGetChildControl<IntegerControl>("trackingState");
+                int tsVal = tsCtrl != null ? tsCtrl.ReadValue() : (trackedCtrl ? 3 : 0);
+
+                Vector3 localPos = xrCtrl.devicePosition != null ? xrCtrl.devicePosition.ReadValue() : Vector3.zero;
+                if (localPos.sqrMagnitude < 0.0001f)
+                {
+                    Vector3Control ptrPos = xrCtrl.TryGetChildControl<Vector3Control>("pointerPosition");
+                    if (ptrPos != null) localPos = ptrPos.ReadValue();
+                }
+                Quaternion localRot = xrCtrl.deviceRotation != null ? xrCtrl.deviceRotation.ReadValue() : Quaternion.identity;
+
+                if (trackedCtrl && (tsVal & 1) != 0 && localPos.sqrMagnitude > 0.00001f && bestQuality < CtrlTrackingQuality.Live6DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Live6DOF;
+                    bestLocalPos = localPos;
+                    bestLocalRot = localRot;
+                }
+                else if (trackedCtrl && (tsVal & 2) != 0 && bestQuality < CtrlTrackingQuality.Orientation3DOF)
+                {
+                    bestQuality = CtrlTrackingQuality.Orientation3DOF;
+                    bestLocalRot = localRot;
+                }
+            }
+#endif
+
+            state.Quality = bestQuality;
+            if (bestQuality != CtrlTrackingQuality.Disconnected)
+            {
+                state.TrackingPos = bestLocalPos;
+                state.TrackingRot = bestLocalRot;
+                TransformLocalPoseToWorld(bestLocalPos, bestLocalRot, out state.WorldPos, out state.WorldRot);
             }
 
             return state;
@@ -1238,25 +1505,26 @@ namespace PsychophysicsVR.Tracking
 
         private void TransformLocalPoseToWorld(Vector3 localPos, Quaternion localRot, out Vector3 worldPos, out Quaternion worldRot)
         {
-            if (_vrCam != null && TryGetHmdOpenXRPose(out Vector3 hmdLocalPos, out Quaternion hmdLocalRot))
+            // Camera Offset (parent of Main Camera) is the exact OpenXR tracking space used by TrackedPoseDriver
+            Transform trackingSpace = (_vrCam != null && _vrCam.transform.parent != null) ? _vrCam.transform.parent : null;
+            if (trackingSpace != null)
             {
-                Quaternion yawAlign = Quaternion.Euler(0f, _vrCam.transform.eulerAngles.y - hmdLocalRot.eulerAngles.y, 0f);
-                worldPos = _vrCam.transform.position + yawAlign * (localPos - hmdLocalPos);
-                worldRot = yawAlign * localRot;
+                worldPos = trackingSpace.TransformPoint(localPos);
+                worldRot = trackingSpace.rotation * localRot;
                 return;
             }
 
-            Transform xrOrigin = (_vrCam != null && _vrCam.transform.parent != null) ? _vrCam.transform.parent : null;
-            if (xrOrigin != null)
+            // Full 3D quaternion alignment if Main Camera has no XR Origin parent (never gimbal-flips on downward gaze)
+            if (_vrCam != null && TryGetHmdOpenXRPose(out Vector3 hmdLocalPos, out Quaternion hmdLocalRot))
             {
-                worldPos = xrOrigin.TransformPoint(localPos);
-                worldRot = xrOrigin.rotation * localRot;
+                Quaternion worldFromXR = _vrCam.transform.rotation * Quaternion.Inverse(hmdLocalRot);
+                worldPos = _vrCam.transform.position + worldFromXR * (localPos - hmdLocalPos);
+                worldRot = worldFromXR * localRot;
+                return;
             }
-            else
-            {
-                worldPos = localPos;
-                worldRot = localRot;
-            }
+
+            worldPos = localPos;
+            worldRot = localRot;
         }
 
 #if ENABLE_INPUT_SYSTEM
@@ -1332,46 +1600,6 @@ namespace PsychophysicsVR.Tracking
             return false;
         }
 
-        private void UpdateControllerMarker(Transform marker, bool isRight, bool visible, Vector3 rawPos, Quaternion rawRot)
-        {
-            if (marker == null) return;
-            CriticallyDampedSpring3D posSpring = isRight ? _rightWandPosSpring : _leftWandPosSpring;
-            CriticallyDampedQuaternion rotSpring = isRight ? _rightWandRotSpring : _leftWandRotSpring;
-
-            if (!visible)
-            {
-                marker.gameObject.SetActive(false);
-                posSpring.Reset();
-                rotSpring.Reset();
-                return;
-            }
-
-            if (!marker.gameObject.activeSelf || Vector3.Distance(marker.position, rawPos) > 0.20f)
-            {
-                marker.gameObject.SetActive(true);
-                posSpring.Snap(rawPos);
-                rotSpring.Snap(rawRot);
-                marker.position = rawPos;
-                marker.rotation = rawRot;
-            }
-            else
-            {
-                float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
-                marker.position = posSpring.Step(rawPos, dt, 10.0f);
-                marker.rotation = rotSpring.Step(rawRot, dt, 10.0f);
-            }
-
-            if (_ctrlPingTimer > 0f)
-            {
-                float s = 1.0f + 0.45f * Mathf.Abs(Mathf.Sin(_ctrlPingTimer * 12f));
-                marker.localScale = Vector3.one * s;
-            }
-            else
-            {
-                marker.localScale = Vector3.one;
-            }
-        }
-
         private void RefreshDynamicButtonLabels()
         {
             if (!showVRDashboard || _boardRoot == null || _guidedState != GuidedCalibState.Idle) return;
@@ -1379,16 +1607,16 @@ namespace PsychophysicsVR.Tracking
             if (_headerText != null && controller != null && receiver != null)
             {
                 string fStr = receiver.handFingersTracked ? "21-Fingers: ON" : "Arm Tracking";
-                string ctrlStr = _anyControllerTracked ? "VR Ctrl: ON" : "Gaze Mode (3s Hold)";
-                _headerText.text = $"PIMAX + D455C v6.5  |  {fStr}  |  {ctrlStr}";
+                string ctrlStr = $"R:{_rightQuality} L:{_leftQuality}";
+                _headerText.text = $"PIMAX + D455C v7.0  |  {fStr}  |  {ctrlStr}";
             }
             if (_statusText != null && controller != null)
             {
                 string hint = !string.IsNullOrEmpty(_ctrlPingStatusMsg)
                     ? _ctrlPingStatusMsg
                     : (_anyControllerTracked
-                        ? "Controller: [A/X] Menu | [B/Y] Mesh | [Grip] Arm | [F] Call Ctrl"
-                        : "Tip: Press [F] / 'Locate Ctrl' if hidden — OR Hold Gaze 3s to Click!");
+                        ? "Controller: [A/X] Menu | [B/Y] Mesh | [Grip] Arm | [Grip+Trig] Quick Match"
+                        : "Hold controller in HMD view OR Hold Gaze 3s to Click!");
                 _statusText.text = $"{controller.CalibrationStatusMessage}\n{hint}";
             }
 
@@ -1414,16 +1642,16 @@ namespace PsychophysicsVR.Tracking
 
         private void BuildGuidedCalibrationArena()
         {
-            _guidedArenaRoot = new GameObject("Guided_4Stop_Calibration_Arena");
+            _guidedArenaRoot = new GameObject("Guided_5Stop_Calibration_Arena");
 
-            _guidedBannerText = CreateWorldText(_guidedArenaRoot.transform, "GuidedBannerText", Vector3.zero, 44, Color.white);
+            _guidedBannerText = CreateWorldText(_guidedArenaRoot.transform, "GuidedBannerText", Vector3.zero, 42, Color.white);
 
             _rightTargetOrb = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform;
             _rightTargetOrb.name = "RightArmTargetOrb";
             Destroy(_rightTargetOrb.GetComponent<Collider>());
             _rightTargetOrb.SetParent(_guidedArenaRoot.transform, false);
             _rightTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
-            SetMaterialColor(_rightTargetOrb.gameObject, Color.cyan);
+            InitUnlitMaterial(_rightTargetOrb.gameObject, Color.cyan);
             CreateBullseyeCore(_rightTargetOrb, Color.white);
 
             _leftTargetOrb = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform;
@@ -1431,21 +1659,21 @@ namespace PsychophysicsVR.Tracking
             Destroy(_leftTargetOrb.GetComponent<Collider>());
             _leftTargetOrb.SetParent(_guidedArenaRoot.transform, false);
             _leftTargetOrb.localScale = Vector3.one * TargetOrbDiameter;
-            SetMaterialColor(_leftTargetOrb.gameObject, new Color(1f, 0.72f, 0.15f));
+            InitUnlitMaterial(_leftTargetOrb.gameObject, new Color(1f, 0.72f, 0.15f));
             CreateBullseyeCore(_leftTargetOrb, Color.white);
 
             _rightPathPreviewLine = CreatePathPreviewLine("RightGuidedPathLine", new Color(0.2f, 0.85f, 1.0f, 0.5f));
             _leftPathPreviewLine = CreatePathPreviewLine("LeftGuidedPathLine", new Color(1.0f, 0.72f, 0.2f, 0.5f));
 
             _rightTetherLine = CreatePathPreviewLine("RightTetherLine", Color.yellow);
-            _rightTetherLine.startWidth = 0.008f;
-            _rightTetherLine.endWidth = 0.004f;
+            _rightTetherLine.startWidth = 0.006f;
+            _rightTetherLine.endWidth = 0.003f;
             _rightTetherLine.positionCount = 2;
             _rightTetherLine.enabled = false;
 
             _leftTetherLine = CreatePathPreviewLine("LeftTetherLine", Color.yellow);
-            _leftTetherLine.startWidth = 0.008f;
-            _leftTetherLine.endWidth = 0.004f;
+            _leftTetherLine.startWidth = 0.006f;
+            _leftTetherLine.endWidth = 0.003f;
             _leftTetherLine.positionCount = 2;
             _leftTetherLine.enabled = false;
         }
@@ -1457,7 +1685,7 @@ namespace PsychophysicsVR.Tracking
             Destroy(core.GetComponent<Collider>());
             core.transform.SetParent(parentOrb, false);
             core.transform.localScale = Vector3.one * 0.285f; // ~8 mm inside 2.8 cm orb
-            SetMaterialColor(core, coreColor);
+            InitUnlitMaterial(core, coreColor);
         }
 
         private LineRenderer CreatePathPreviewLine(string name, Color color)
@@ -1465,10 +1693,9 @@ namespace PsychophysicsVR.Tracking
             GameObject go = new GameObject(name);
             go.transform.SetParent(_guidedArenaRoot.transform, false);
             LineRenderer lr = go.AddComponent<LineRenderer>();
-            lr.startWidth = 0.005f;
-            lr.endWidth = 0.005f;
-            Shader unlit = Shader.Find("Unlit/Color") ?? Shader.Find("Sprites/Default");
-            lr.sharedMaterial = new Material(unlit) { color = color };
+            lr.startWidth = 0.004f;
+            lr.endWidth = 0.004f;
+            lr.sharedMaterial = CreateUnlitMaterial(color);
             return lr;
         }
 
@@ -1481,13 +1708,13 @@ namespace PsychophysicsVR.Tracking
             Destroy(backdrop.GetComponent<Collider>());
             backdrop.transform.SetParent(_boardRoot.transform, false);
             backdrop.transform.localScale = new Vector3(0.58f, 0.54f, 0.008f);
-            SetMaterialColor(backdrop, new Color(0.08f, 0.11f, 0.16f));
+            InitUnlitMaterial(backdrop, new Color(0.08f, 0.11f, 0.16f));
 
             _headerText = CreateWorldText(_boardRoot.transform, "HeaderText", new Vector3(0f, 0.240f, -0.008f), 40, Color.cyan);
             _statusText = CreateWorldText(_boardRoot.transform, "StatusText", new Vector3(0f, 0.192f, -0.008f), 28, new Color(0.85f, 0.92f, 1.0f));
 
             CreateVRButton(new Vector3(0.0f, 0.130f, -0.010f), new Vector2(0.54f, 0.048f),
-                new Color(0.14f, 0.62f, 0.42f), () => "GUIDED 4-STOP HOLD CALIBRATION (All Modes)",
+                new Color(0.14f, 0.62f, 0.42f), () => "5-STOP 6-DOF EXTRINSIC CALIBRATION",
                 () => StartGuidedPathCalibrationPrompt());
 
             CreateVRButton(new Vector3(-0.14f, 0.074f, -0.010f), new Vector2(0.26f, 0.044f),
@@ -1556,7 +1783,7 @@ namespace PsychophysicsVR.Tracking
                 () => { if (controller != null) controller.shoulderOffsetFromHead.y = Mathf.Min(0.05f, controller.shoulderOffsetFromHead.y + 0.02f); });
 
             CreateVRButton(new Vector3(-0.14f, -0.240f, -0.010f), new Vector2(0.26f, 0.036f),
-                new Color(0.68f, 0.36f, 0.10f), () => "Locate / Call Ctrl (F)",
+                new Color(0.68f, 0.36f, 0.10f), () => "Ping / Poll Controllers",
                 () => ForceCallControllerPosition());
 
             CreateVRButton(new Vector3(0.14f, -0.240f, -0.010f), new Vector2(0.26f, 0.036f),
@@ -1569,9 +1796,7 @@ namespace PsychophysicsVR.Tracking
             _laserLine.positionCount = 2;
             _laserLine.startWidth = 0.003f;
             _laserLine.endWidth = 0.0015f;
-            Shader unlit = Shader.Find("Unlit/Color") ?? Shader.Find("Sprites/Default");
-            Material laserMat = new Material(unlit) { color = Color.cyan };
-            _laserLine.sharedMaterial = laserMat;
+            _laserLine.sharedMaterial = CreateUnlitMaterial(Color.cyan);
             _laserLine.enabled = false;
 
             GameObject dotGo = GameObject.CreatePrimitive(PrimitiveType.Sphere);
@@ -1579,56 +1804,87 @@ namespace PsychophysicsVR.Tracking
             Destroy(dotGo.GetComponent<Collider>());
             dotGo.transform.SetParent(this.transform, false);
             dotGo.transform.localScale = Vector3.one * 0.012f;
-            SetMaterialColor(dotGo, Color.yellow);
+            InitUnlitMaterial(dotGo, Color.yellow);
             dotGo.SetActive(false);
             _cursorDot = dotGo.transform;
 
-            _rightCtrlMarker = CreateControllerWand("RightPimaxControllerVisual", new Color(0.2f, 0.9f, 1.0f));
-            _leftCtrlMarker = CreateControllerWand("LeftPimaxControllerVisual", new Color(1.0f, 0.7f, 0.2f));
+            _rightWandRefs = CreateControllerWand("RightPimaxControllerVisual", new Color(0.15f, 0.92f, 1.0f));
+            _rightCtrlMarker = _rightWandRefs.Root;
+            _leftWandRefs = CreateControllerWand("LeftPimaxControllerVisual", new Color(1.0f, 0.72f, 0.18f));
+            _leftCtrlMarker = _leftWandRefs.Root;
         }
 
         private void TryCalibrateWithActiveController()
         {
             if (controller == null) return;
             ControllerState right = ReadControllerState(isLeft: false);
-            if (right.Tracked || _hasCachedRight)
+            if (right.IsLive6DOF || _hasCachedRight)
             {
-                controller.CalibrateToVRController(right.Tracked ? right.WorldPos : _cachedRightPos, right.Tracked ? right.WorldRot : _cachedRightRot, false);
+                controller.CalibrateToVRController(right.IsLive6DOF ? right.WorldPos : _cachedRightPos, right.IsLive6DOF ? right.WorldRot : _cachedRightRot, false);
                 return;
             }
             ControllerState left = ReadControllerState(isLeft: true);
-            if (left.Tracked || _hasCachedLeft)
+            if (left.IsLive6DOF || _hasCachedLeft)
             {
-                controller.CalibrateToVRController(left.Tracked ? left.WorldPos : _cachedLeftPos, left.Tracked ? left.WorldRot : _cachedLeftRot, true);
+                controller.CalibrateToVRController(left.IsLive6DOF ? left.WorldPos : _cachedLeftPos, left.IsLive6DOF ? left.WorldRot : _cachedLeftRot, true);
                 return;
             }
             controller.PerformOneClickCalibration();
         }
 
-        private Transform CreateControllerWand(string name, Color col)
+        private WandVisualRefs CreateControllerWand(string name, Color col)
         {
             GameObject root = new GameObject(name);
             root.transform.SetParent(this.transform, false);
 
+            WandVisualRefs refs = new WandVisualRefs
+            {
+                Root = root.transform,
+                BaseColor = col
+            };
+
+            // Slim grip handle positioned below/behind grip origin so it never obscures the crosshair
             GameObject grip = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
             grip.name = "Handle";
             Destroy(grip.GetComponent<Collider>());
             grip.transform.SetParent(root.transform, false);
-            grip.transform.localPosition = new Vector3(0f, -0.03f, -0.02f);
+            grip.transform.localPosition = new Vector3(0f, -0.045f, -0.025f);
             grip.transform.localRotation = Quaternion.Euler(35f, 0f, 0f);
-            grip.transform.localScale = new Vector3(0.032f, 0.055f, 0.032f);
-            SetMaterialColor(grip, new Color(0.18f, 0.20f, 0.25f));
+            grip.transform.localScale = new Vector3(0.028f, 0.050f, 0.028f);
+            InitUnlitMaterial(grip, new Color(0.16f, 0.18f, 0.24f));
 
-            GameObject ring = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            ring.name = "TipEmitter";
-            Destroy(ring.GetComponent<Collider>());
-            ring.transform.SetParent(root.transform, false);
-            ring.transform.localPosition = new Vector3(0f, 0.01f, 0.04f);
-            ring.transform.localScale = new Vector3(0.016f, 0.014f, 0.016f);
-            SetMaterialColor(ring, col);
+            // 1.2 cm precision core centered EXACTLY at grip origin (0,0,0) used by OpenXR & calibration
+            GameObject core = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            core.name = "PrecisionCore";
+            Destroy(core.GetComponent<Collider>());
+            core.transform.SetParent(root.transform, false);
+            core.transform.localPosition = Vector3.zero;
+            core.transform.localScale = Vector3.one * 0.012f;
+            InitUnlitMaterial(core, col);
+            refs.StatusObjects.Add(core);
+
+            // 3 orthogonal 2.8 cm crosshair axes centered at grip origin (0,0,0)
+            Vector3[] axisScales =
+            {
+                new Vector3(0.028f, 0.0022f, 0.0022f),
+                new Vector3(0.0022f, 0.028f, 0.0022f),
+                new Vector3(0.0022f, 0.0022f, 0.028f)
+            };
+            string[] axisNames = { "CrossX", "CrossY", "CrossZ" };
+            for (int i = 0; i < 3; i++)
+            {
+                GameObject bar = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                bar.name = axisNames[i];
+                Destroy(bar.GetComponent<Collider>());
+                bar.transform.SetParent(root.transform, false);
+                bar.transform.localPosition = Vector3.zero;
+                bar.transform.localScale = axisScales[i];
+                InitUnlitMaterial(bar, col);
+                refs.StatusObjects.Add(bar);
+            }
 
             root.SetActive(false);
-            return root.transform;
+            return refs;
         }
 
         private void CreateVRButton(Vector3 localPos, Vector2 size, Color color, Func<string> labelFunc, Action onClick)
@@ -1638,7 +1894,7 @@ namespace PsychophysicsVR.Tracking
             btnGo.transform.SetParent(_boardRoot.transform, false);
             btnGo.transform.localPosition = localPos;
             btnGo.transform.localScale = new Vector3(size.x, size.y, 0.008f);
-            SetMaterialColor(btnGo, color);
+            InitUnlitMaterial(btnGo, color);
 
             TextMesh txt = CreateWorldText(btnGo.transform, "Label", new Vector3(0f, 0f, -0.6f), 32, Color.white);
             txt.transform.localScale = new Vector3(1f / size.x, 1f / size.y, 1f / 0.008f);
@@ -1670,16 +1926,36 @@ namespace PsychophysicsVR.Tracking
             return tm;
         }
 
+        private static Material CreateUnlitMaterial(Color color)
+        {
+            Shader unlit = Shader.Find("Universal Render Pipeline/Unlit")
+                        ?? Shader.Find("Unlit/Color")
+                        ?? Shader.Find("Sprites/Default");
+            Material mat = new Material(unlit);
+            mat.color = color;
+            if (mat.HasProperty("_BaseColor"))
+                mat.SetColor("_BaseColor", color);
+            return mat;
+        }
+
+        private static void InitUnlitMaterial(GameObject go, Color color)
+        {
+            Renderer r = go.GetComponent<Renderer>();
+            if (r != null)
+            {
+                r.sharedMaterial = CreateUnlitMaterial(color);
+            }
+        }
+
         private static void SetMaterialColor(GameObject go, Color color)
         {
             Renderer r = go.GetComponent<Renderer>();
             if (r != null && r.sharedMaterial != null)
             {
-                Material mat = new Material(r.sharedMaterial);
+                Material mat = r.sharedMaterial;
                 mat.color = color;
                 if (mat.HasProperty("_BaseColor"))
                     mat.SetColor("_BaseColor", color);
-                r.material = mat;
             }
         }
     }

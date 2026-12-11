@@ -59,14 +59,14 @@ namespace PsychophysicsVR.Tracking
             EditorUtility.SetDirty(controller);
             EditorUtility.SetDirty(vrUi);
 
-            Debug.Log("✅ [Psychophysics VR v6.3] Scene Setup & OpenXR Controller Profiles Ready!");
+            Debug.Log("✅ [Psychophysics VR v7.0] Scene Setup & OpenXR Controller Profiles Ready!");
             EditorUtility.DisplayDialog(
-                "Psychophysics VR v6.3 Setup Complete!",
+                "Psychophysics VR v7.0 Setup Complete!",
                 "Ready with:\n" +
-                "• Guided 8s 6-DOF 3D Path Calibration + Lag-Compensated Procrustes Solver\n" +
-                "• Continuous Multi-Backend Pimax Controller Pose & Wand Tracking\n" +
+                "• Priority Always-Visible 6-DOF VR Controllers (BeforeRender Lock)\n" +
+                "• Zero-Keyboard 5-Stop Horn-Umeyama Extrinsic Calibration\n" +
                 "• 3-Second Gaze-Dwell Auto-Click In-Headset 3D Dashboard\n" +
-                "• Rigid-Link Kalman + CDSO PD Joint Controller",
+                "• Metric Stereo-Depth Hand Fusion + CDSO PD Joint Controller",
                 "Awesome!"
             );
         }

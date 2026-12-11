@@ -46,6 +46,14 @@ namespace PsychophysicsVR.Tracking
         [Tooltip("Mirror X axis (keep true when the D455C camera is facing the user).")]
         public bool mirrorX = true;
 
+        [Header("Extrinsic Camera-to-OpenXR Registration (Solved by 5-Stop 6-DOF Calibration)")]
+        public bool useExtrinsicCameraRegistration = false;
+        public Quaternion extrinsicCamToTrackingRot = Quaternion.identity;
+        public Vector3 extrinsicCamToTrackingPos = Vector3.zero;
+        public float extrinsicCamScale = 1.0f;
+        public float measuredUpperArmLengthMeters = 0.28f;
+        public float measuredForearmLengthMeters = 0.25f;
+
         [Header("Continuous-Discrete Kalman Filter Tuning")]
         [Tooltip("Process velocity noise (higher = faster response to sudden acceleration, lower = smoother).")]
         [Range(0.2f, 12.0f)]
@@ -96,6 +104,16 @@ namespace PsychophysicsVR.Tracking
         public Vector3 LocalLeftShoulderToWrist { get; private set; }
         public Vector3 LocalOppositeToActiveShoulder { get; private set; }
 
+        // Full 3D Kalman-filtered joint positions in Unity-LH Camera Space (meters)
+        public Vector3 CamRightShoulderPos { get; private set; }
+        public Vector3 CamRightElbowPos { get; private set; }
+        public Vector3 CamRightWristPos { get; private set; }
+        public Vector3 CamRightPalmPos { get; private set; }
+        public Vector3 CamLeftShoulderPos { get; private set; }
+        public Vector3 CamLeftElbowPos { get; private set; }
+        public Vector3 CamLeftWristPos { get; private set; }
+        public Vector3 CamLeftPalmPos { get; private set; }
+
         public bool HasValidTracking => trackingConfidence > 0.30f || leftTrackingConfidence > 0.30f;
 
         // Thread-safe raw receive buffer
@@ -115,6 +133,7 @@ namespace PsychophysicsVR.Tracking
         private bool _newPacketAvailable;
 
         // Continuous-Discrete 3D Kalman Filters (Right Arm)
+        private KalmanFilter3D _kalmanCamRightShoulder;
         private KalmanFilter3D _kalmanRelElbow;
         private KalmanFilter3D _kalmanRelWrist;
         private KalmanFilter3D _kalmanRelIndex;
@@ -124,6 +143,7 @@ namespace PsychophysicsVR.Tracking
         private readonly Vector3[] _filteredHandRelOffsets = new Vector3[21];
 
         // Continuous-Discrete 3D Kalman Filters (Left Arm)
+        private KalmanFilter3D _kalmanCamLeftShoulder;
         private KalmanFilter3D _leftKalmanRelElbow;
         private KalmanFilter3D _leftKalmanRelWrist;
         private KalmanFilter3D _leftKalmanRelIndex;
@@ -140,12 +160,14 @@ namespace PsychophysicsVR.Tracking
 
         private void Awake()
         {
+            _kalmanCamRightShoulder = new KalmanFilter3D(0.8f, kalmanMeasurementNoiseBase * 2.0f, 4.5f, 0.12f);
             _kalmanRelElbow = new KalmanFilter3D(kalmanProcessNoiseVel, kalmanMeasurementNoiseBase, kalmanVelocityDamping, 0.08f);
             _kalmanRelWrist = new KalmanFilter3D(kalmanProcessNoiseVel * 1.25f, kalmanMeasurementNoiseBase, kalmanVelocityDamping, 0.10f);
             _kalmanRelIndex = new KalmanFilter3D(kalmanProcessNoiseVel * 1.25f, kalmanMeasurementNoiseBase * 1.5f, kalmanVelocityDamping, 0.10f);
             _kalmanRelPinky = new KalmanFilter3D(kalmanProcessNoiseVel * 1.25f, kalmanMeasurementNoiseBase * 1.5f, kalmanVelocityDamping, 0.10f);
             _kalmanChestAxis = new KalmanFilter3D(0.4f, 0.002f, 4.0f, 0.05f);
 
+            _kalmanCamLeftShoulder = new KalmanFilter3D(0.8f, kalmanMeasurementNoiseBase * 2.0f, 4.5f, 0.12f);
             _leftKalmanRelElbow = new KalmanFilter3D(kalmanProcessNoiseVel, kalmanMeasurementNoiseBase, kalmanVelocityDamping, 0.08f);
             _leftKalmanRelWrist = new KalmanFilter3D(kalmanProcessNoiseVel * 1.25f, kalmanMeasurementNoiseBase, kalmanVelocityDamping, 0.10f);
             _leftKalmanRelIndex = new KalmanFilter3D(kalmanProcessNoiseVel * 1.25f, kalmanMeasurementNoiseBase * 1.5f, kalmanVelocityDamping, 0.10f);
@@ -178,6 +200,9 @@ namespace PsychophysicsVR.Tracking
         {
             if (_kalmanRelElbow == null) return;
 
+            if (_kalmanCamRightShoulder != null) _kalmanCamRightShoulder.measurementNoiseBase = kalmanMeasurementNoiseBase * 2.0f;
+            if (_kalmanCamLeftShoulder != null) _kalmanCamLeftShoulder.measurementNoiseBase = kalmanMeasurementNoiseBase * 2.0f;
+
             ApplyKalmanTuning(_kalmanRelElbow, 1.0f);
             ApplyKalmanTuning(_kalmanRelWrist, 1.25f);
             ApplyKalmanTuning(_kalmanRelIndex, 1.25f);
@@ -208,6 +233,60 @@ namespace PsychophysicsVR.Tracking
         {
             _autoCalibSampleCount = 0;
             autoCalibrationLocked = false;
+        }
+
+        public Transform GetXRTrackingSpace()
+        {
+            return (_vrCam != null && _vrCam.transform.parent != null) ? _vrCam.transform.parent : null;
+        }
+
+        public Vector3 TransformCameraPointToWorld(Vector3 camPt)
+        {
+            Vector3 trackingPt = extrinsicCamToTrackingPos + extrinsicCamToTrackingRot * (camPt * extrinsicCamScale);
+            Transform ts = GetXRTrackingSpace();
+            return ts != null ? ts.TransformPoint(trackingPt) : trackingPt;
+        }
+
+        public Quaternion GetExtrinsicCameraToWorldRotation()
+        {
+            Transform ts = GetXRTrackingSpace();
+            return ts != null ? ts.rotation * extrinsicCamToTrackingRot : extrinsicCamToTrackingRot;
+        }
+
+        public void ApplyExtrinsicCalibration(Quaternion camToTrackingRot, Vector3 camToTrackingPos, float scale)
+        {
+            extrinsicCamToTrackingRot = camToTrackingRot.normalized;
+            extrinsicCamToTrackingPos = camToTrackingPos;
+            extrinsicCamScale = Mathf.Clamp(scale, 0.55f, 1.85f);
+            useExtrinsicCameraRegistration = true;
+            continuousAutoCalibration = false;
+
+            armScale = extrinsicCamScale;
+            Vector3 euler = extrinsicCamToTrackingRot.eulerAngles;
+            cameraPitchOffsetDeg = NormalizeSignedAngle(euler.x);
+            cameraYawOffsetDeg = NormalizeSignedAngle(euler.y);
+            cameraRollOffsetDeg = NormalizeSignedAngle(euler.z);
+        }
+
+        private static float NormalizeSignedAngle(float deg)
+        {
+            deg %= 360f;
+            if (deg > 180f) deg -= 360f;
+            if (deg < -180f) deg += 360f;
+            return deg;
+        }
+
+        private static Vector3 ComputeAnatomicalPalmCenter(Vector3 wrist, Vector3 elbow, Vector3 idx, Vector3 pky)
+        {
+            Vector3 knuckleMid = (idx + pky) * 0.5f;
+            Vector3 wristToKnuckle = knuckleMid - wrist;
+            float dist = wristToKnuckle.magnitude;
+            if (dist >= 0.03f && dist <= 0.15f)
+            {
+                return wrist + wristToKnuckle * 0.55f;
+            }
+            Vector3 foreDir = wrist - elbow;
+            return foreDir.sqrMagnitude > 1e-5f ? wrist + foreDir.normalized * 0.065f : wrist;
         }
 
         public void CalibrateArmScaleToAvatar(float avatarTotalArmLength)
@@ -265,12 +344,14 @@ namespace PsychophysicsVR.Tracking
             float now = Time.unscaledTime;
 
             // --- 1. Predict Continuously at 90/120 Hz VR Frame Rate (Zero Sample-and-Hold Staircase!) ---
+            _kalmanCamRightShoulder.Predict(dt);
             _kalmanRelElbow.Predict(dt);
             _kalmanRelWrist.Predict(dt);
             _kalmanRelIndex.Predict(dt);
             _kalmanRelPinky.Predict(dt);
             _kalmanChestAxis.Predict(dt);
 
+            _kalmanCamLeftShoulder.Predict(dt);
             _leftKalmanRelElbow.Predict(dt);
             _leftKalmanRelWrist.Predict(dt);
             _leftKalmanRelIndex.Predict(dt);
@@ -288,16 +369,29 @@ namespace PsychophysicsVR.Tracking
 
                 float realUpper = Vector3.Distance(s, e);
                 float realFore = Vector3.Distance(e, w);
-                if (realUpper + realFore > 0.25f && realUpper + realFore < 1.1f)
+                float leftUpper = Vector3.Distance(ls, le);
+                float leftFore = Vector3.Distance(le, lw);
+
+                bool useLeftLen = hasDual && (lConf > conf + 0.05f || conf < 0.35f) && leftUpper + leftFore > 0.25f;
+                float activeUpper = useLeftLen ? leftUpper : realUpper;
+                float activeFore = useLeftLen ? leftFore : realFore;
+
+                if (activeUpper >= 0.18f && activeUpper <= 0.42f)
+                    measuredUpperArmLengthMeters = Mathf.Lerp(measuredUpperArmLengthMeters, activeUpper, 0.08f);
+                if (activeFore >= 0.16f && activeFore <= 0.38f)
+                    measuredForearmLengthMeters = Mathf.Lerp(measuredForearmLengthMeters, activeFore, 0.08f);
+
+                if (activeUpper + activeFore > 0.25f && activeUpper + activeFore < 1.1f)
                 {
                     measuredRealArmLengthMeters = Mathf.Lerp(
-                        measuredRealArmLengthMeters <= 0.01f ? (realUpper + realFore) : measuredRealArmLengthMeters,
-                        realUpper + realFore,
+                        measuredRealArmLengthMeters <= 0.01f ? (activeUpper + activeFore) : measuredRealArmLengthMeters,
+                        activeUpper + activeFore,
                         0.10f
                     );
                 }
 
-                // Right Arm Kalman measurement update
+                // Right Arm Kalman measurement update (both camera-space shoulder & shoulder-relative kinematics)
+                _kalmanCamRightShoulder.UpdateMeasurement(s, conf);
                 _kalmanRelElbow.UpdateMeasurement(e - s, conf);
                 _kalmanRelWrist.UpdateMeasurement(w - s, conf);
                 _kalmanRelIndex.UpdateMeasurement(idx - s, conf);
@@ -322,6 +416,7 @@ namespace PsychophysicsVR.Tracking
                 // Left Arm Kalman measurement update
                 if (hasDual)
                 {
+                    _kalmanCamLeftShoulder.UpdateMeasurement(ls, lConf);
                     _leftKalmanRelElbow.UpdateMeasurement(le - ls, lConf);
                     _leftKalmanRelWrist.UpdateMeasurement(lw - ls, lConf);
                     _leftKalmanRelIndex.UpdateMeasurement(lidx - ls, lConf);
@@ -340,19 +435,13 @@ namespace PsychophysicsVR.Tracking
                 }
 
                 // --- 3. Continuous Background Torso-Axis Auto-Calibration ---
-                if (continuousAutoCalibration && oppS.sqrMagnitude > 0.04f && conf > 0.55f)
+                if (!useExtrinsicCameraRegistration && continuousAutoCalibration && oppS.sqrMagnitude > 0.04f && conf > 0.55f)
                 {
                     RunBackgroundAutoCalibration(dt);
                 }
             }
 
-            // --- 4. Project Continuous Predicted Arm Positions Into Unity World Space Every Frame ---
-            Quaternion baseRot = cameraOrientationReference != null ? cameraOrientationReference.rotation : Quaternion.identity;
-            Quaternion yawRot = Quaternion.Euler(cameraPitchOffsetDeg, cameraYawOffsetDeg, cameraRollOffsetDeg) * baseRot;
-
-            Vector3 worldRightShoulder = avatarShoulderAnchor != null ? avatarShoulderAnchor.position : transform.position;
-            Vector3 worldLeftShoulder = leftAvatarShoulderAnchor != null ? leftAvatarShoulderAnchor.position : worldRightShoulder + new Vector3(-0.34f, 0f, 0f);
-
+            // --- 4. Compute Camera-Space Filtered Coordinates & Project Into Unity World Space ---
             Vector3 predRelElbow = _kalmanRelElbow.Position;
             Vector3 predRelWrist = _kalmanRelWrist.Position;
             Vector3 predRelIndex = _kalmanRelIndex.Position;
@@ -361,45 +450,112 @@ namespace PsychophysicsVR.Tracking
             LocalShoulderToWrist = predRelWrist;
             LocalOppositeToActiveShoulder = _kalmanChestAxis.Position;
 
-            ShoulderPos = worldRightShoulder;
-            ElbowPos = worldRightShoulder + yawRot * (predRelElbow * armScale);
-            WristPos = worldRightShoulder + yawRot * (predRelWrist * armScale);
-            IndexPos = worldRightShoulder + yawRot * (predRelIndex * armScale);
-            PinkyPos = worldRightShoulder + yawRot * (predRelPinky * armScale);
+            Vector3 camRS = _kalmanCamRightShoulder.Position;
+            CamRightShoulderPos = camRS;
+            CamRightElbowPos = camRS + predRelElbow;
+            CamRightWristPos = camRS + predRelWrist;
+            Vector3 camRIdx = camRS + predRelIndex;
+            Vector3 camRPky = camRS + predRelPinky;
+            CamRightPalmPos = ComputeAnatomicalPalmCenter(CamRightWristPos, CamRightElbowPos, camRIdx, camRPky);
 
-            if (handFingersTracked)
-            {
-                for (int i = 0; i < 21; i++)
-                {
-                    HandLandmarksWorld[i] = WristPos + yawRot * _filteredHandRelOffsets[i];
-                }
-                IndexPos = HandLandmarksWorld[5];
-                PinkyPos = HandLandmarksWorld[17];
-            }
+            Vector3 lPredElbow = _leftKalmanRelElbow.Position;
+            Vector3 lPredWrist = _leftKalmanRelWrist.Position;
+            Vector3 lPredIndex = _leftKalmanRelIndex.Position;
+            Vector3 lPredPinky = _leftKalmanRelPinky.Position;
 
             if (_leftKalmanRelWrist.Initialized)
             {
-                Vector3 lPredElbow = _leftKalmanRelElbow.Position;
-                Vector3 lPredWrist = _leftKalmanRelWrist.Position;
-                Vector3 lPredIndex = _leftKalmanRelIndex.Position;
-                Vector3 lPredPinky = _leftKalmanRelPinky.Position;
-
                 LocalLeftShoulderToWrist = lPredWrist;
+                Vector3 camLS = _kalmanCamLeftShoulder.Initialized
+                    ? _kalmanCamLeftShoulder.Position
+                    : (camRS - _kalmanChestAxis.Position);
+                CamLeftShoulderPos = camLS;
+                CamLeftElbowPos = camLS + lPredElbow;
+                CamLeftWristPos = camLS + lPredWrist;
+                Vector3 camLIdx = camLS + lPredIndex;
+                Vector3 camLPky = camLS + lPredPinky;
+                CamLeftPalmPos = ComputeAnatomicalPalmCenter(CamLeftWristPos, CamLeftElbowPos, camLIdx, camLPky);
+            }
 
-                LeftShoulderPos = worldLeftShoulder;
-                LeftElbowPos = worldLeftShoulder + yawRot * (lPredElbow * armScale);
-                LeftWristPos = worldLeftShoulder + yawRot * (lPredWrist * armScale);
-                LeftIndexPos = worldLeftShoulder + yawRot * (lPredIndex * armScale);
-                LeftPinkyPos = worldLeftShoulder + yawRot * (lPredPinky * armScale);
+            if (useExtrinsicCameraRegistration)
+            {
+                Quaternion camToWorldRot = GetExtrinsicCameraToWorldRotation();
+                ShoulderPos = TransformCameraPointToWorld(CamRightShoulderPos);
+                ElbowPos = TransformCameraPointToWorld(CamRightElbowPos);
+                WristPos = TransformCameraPointToWorld(CamRightWristPos);
+                IndexPos = TransformCameraPointToWorld(camRIdx);
+                PinkyPos = TransformCameraPointToWorld(camRPky);
 
-                if (leftHandFingersTracked)
+                if (handFingersTracked)
                 {
                     for (int i = 0; i < 21; i++)
                     {
-                        LeftHandLandmarksWorld[i] = LeftWristPos + yawRot * _filteredLeftHandRelOffsets[i];
+                        HandLandmarksWorld[i] = WristPos + camToWorldRot * (_filteredHandRelOffsets[i] * extrinsicCamScale);
                     }
-                    LeftIndexPos = LeftHandLandmarksWorld[5];
-                    LeftPinkyPos = LeftHandLandmarksWorld[17];
+                    IndexPos = HandLandmarksWorld[5];
+                    PinkyPos = HandLandmarksWorld[17];
+                }
+
+                if (_leftKalmanRelWrist.Initialized)
+                {
+                    LeftShoulderPos = TransformCameraPointToWorld(CamLeftShoulderPos);
+                    LeftElbowPos = TransformCameraPointToWorld(CamLeftElbowPos);
+                    LeftWristPos = TransformCameraPointToWorld(CamLeftWristPos);
+                    LeftIndexPos = TransformCameraPointToWorld(CamLeftShoulderPos + lPredIndex);
+                    LeftPinkyPos = TransformCameraPointToWorld(CamLeftShoulderPos + lPredPinky);
+
+                    if (leftHandFingersTracked)
+                    {
+                        for (int i = 0; i < 21; i++)
+                        {
+                            LeftHandLandmarksWorld[i] = LeftWristPos + camToWorldRot * (_filteredLeftHandRelOffsets[i] * extrinsicCamScale);
+                        }
+                        LeftIndexPos = LeftHandLandmarksWorld[5];
+                        LeftPinkyPos = LeftHandLandmarksWorld[17];
+                    }
+                }
+            }
+            else
+            {
+                Quaternion baseRot = cameraOrientationReference != null ? cameraOrientationReference.rotation : Quaternion.identity;
+                Quaternion yawRot = Quaternion.Euler(cameraPitchOffsetDeg, cameraYawOffsetDeg, cameraRollOffsetDeg) * baseRot;
+
+                Vector3 worldRightShoulder = avatarShoulderAnchor != null ? avatarShoulderAnchor.position : transform.position;
+                Vector3 worldLeftShoulder = leftAvatarShoulderAnchor != null ? leftAvatarShoulderAnchor.position : worldRightShoulder + new Vector3(-0.34f, 0f, 0f);
+
+                ShoulderPos = worldRightShoulder;
+                ElbowPos = worldRightShoulder + yawRot * (predRelElbow * armScale);
+                WristPos = worldRightShoulder + yawRot * (predRelWrist * armScale);
+                IndexPos = worldRightShoulder + yawRot * (predRelIndex * armScale);
+                PinkyPos = worldRightShoulder + yawRot * (predRelPinky * armScale);
+
+                if (handFingersTracked)
+                {
+                    for (int i = 0; i < 21; i++)
+                    {
+                        HandLandmarksWorld[i] = WristPos + yawRot * _filteredHandRelOffsets[i];
+                    }
+                    IndexPos = HandLandmarksWorld[5];
+                    PinkyPos = HandLandmarksWorld[17];
+                }
+
+                if (_leftKalmanRelWrist.Initialized)
+                {
+                    LeftShoulderPos = worldLeftShoulder;
+                    LeftElbowPos = worldLeftShoulder + yawRot * (lPredElbow * armScale);
+                    LeftWristPos = worldLeftShoulder + yawRot * (lPredWrist * armScale);
+                    LeftIndexPos = worldLeftShoulder + yawRot * (lPredIndex * armScale);
+                    LeftPinkyPos = worldLeftShoulder + yawRot * (lPredPinky * armScale);
+
+                    if (leftHandFingersTracked)
+                    {
+                        for (int i = 0; i < 21; i++)
+                        {
+                            LeftHandLandmarksWorld[i] = LeftWristPos + yawRot * _filteredLeftHandRelOffsets[i];
+                        }
+                        LeftIndexPos = LeftHandLandmarksWorld[5];
+                        LeftPinkyPos = LeftHandLandmarksWorld[17];
+                    }
                 }
             }
         }

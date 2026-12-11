@@ -133,6 +133,11 @@ namespace PsychophysicsVR.Tracking
         private readonly List<UnityEngine.XR.InputDevice> _xrDeviceCache = new List<UnityEngine.XR.InputDevice>(8);
         private readonly List<XRNodeState> _xrNodeStates = new List<XRNodeState>(16);
 
+        // Runtime 6-DOF Head-Tracking Failsafe (ensures VR camera & Camera Offset always track HMD)
+        private bool _driveHeadPoseAtRuntime;
+        private Transform _runtimeCamOffset;
+        private bool _runtimeOriginHeightAdjusted;
+
 #if ENABLE_INPUT_SYSTEM
         private class HandInputActions
         {
@@ -317,6 +322,9 @@ namespace PsychophysicsVR.Tracking
             if (receiver == null) receiver = GetComponent<RealSenseArmReceiver>();
             _vrCam = Camera.main != null ? Camera.main : UnityEngine.Object.FindFirstObjectByType<Camera>();
 
+            EnsureCameraRigAndHeadTracking();
+            UpdateRuntimeHeadPose();
+
             BuildWorldSpaceVRDashboard();
             BuildGuidedCalibrationArena();
             PositionDashboardInFrontOfUser(immediate: true);
@@ -324,10 +332,98 @@ namespace PsychophysicsVR.Tracking
             _guidedArenaRoot.SetActive(false);
         }
 
+        private void EnsureCameraRigAndHeadTracking()
+        {
+            if (_vrCam == null) return;
+
+            if (_vrCam.nearClipPlane > 0.05f)
+                _vrCam.nearClipPlane = 0.05f;
+
+            // Ensure Main Camera ALWAYS has a tracking-space parent (Camera Offset) so
+            // HMD, controllers, and calibrated D455C camera share the exact same OpenXR origin.
+            if (_vrCam.transform.parent == null)
+            {
+                GameObject offsetGo = GameObject.Find("RuntimeCameraOffset") ?? new GameObject("RuntimeCameraOffset");
+                Vector3 curPos = _vrCam.transform.position;
+                bool isDefaultUnityCam = Vector3.Distance(curPos, new Vector3(0f, 1f, -10f)) < 0.5f;
+                offsetGo.transform.position = isDefaultUnityCam ? new Vector3(0f, 1.2f, 0f) : new Vector3(curPos.x, 1.2f, curPos.z);
+                offsetGo.transform.rotation = Quaternion.identity;
+
+                _vrCam.transform.SetParent(offsetGo.transform, false);
+                _vrCam.transform.localPosition = Vector3.zero;
+                _vrCam.transform.localRotation = Quaternion.identity;
+            }
+            _runtimeCamOffset = _vrCam.transform.parent;
+
+            bool hasTrackedPoseDriver = false;
+            MonoBehaviour[] behaviours = _vrCam.GetComponents<MonoBehaviour>();
+            for (int i = 0; i < behaviours.Length; i++)
+            {
+                if (behaviours[i] == null || !behaviours[i].enabled) continue;
+                string typeName = behaviours[i].GetType().Name;
+                if (typeName.IndexOf("TrackedPoseDriver", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    hasTrackedPoseDriver = true;
+                    break;
+                }
+            }
+
+            if (!hasTrackedPoseDriver)
+            {
+                _driveHeadPoseAtRuntime = true;
+                Debug.Log("[VRDashboardAndController] No enabled TrackedPoseDriver found on Main Camera — enabling built-in 6-DOF OpenXR Head Tracking failsafe.");
+            }
+        }
+
+        private void UpdateRuntimeHeadPose()
+        {
+            if (!_driveHeadPoseAtRuntime || _vrCam == null) return;
+
+            Vector3 hmdPos = Vector3.zero;
+            Quaternion hmdRot = Quaternion.identity;
+            bool gotPose = false;
+
+            _xrNodeStates.Clear();
+            InputTracking.GetNodeStates(_xrNodeStates);
+            for (int i = 0; i < _xrNodeStates.Count; i++)
+            {
+                XRNodeState ns = _xrNodeStates[i];
+                if (ns.nodeType != XRNode.CenterEye && ns.nodeType != XRNode.Head) continue;
+                bool hasP = ns.TryGetPosition(out Vector3 p);
+                bool hasR = ns.TryGetRotation(out Quaternion r);
+                if (hasP || hasR)
+                {
+                    if (hasP) hmdPos = p;
+                    if (hasR) hmdRot = r;
+                    gotPose = true;
+                    if (ns.nodeType == XRNode.CenterEye) break;
+                }
+            }
+
+            if (!gotPose)
+            {
+                gotPose = TryGetHmdOpenXRPose(out hmdPos, out hmdRot);
+            }
+
+            if (!gotPose) return;
+
+            if (!_runtimeOriginHeightAdjusted && _runtimeCamOffset != null && hmdPos.y > 0.35f)
+            {
+                // Floor-level OpenXR origin detected (e.g. Pimax room floor Y=0): drop offset to 0 so seated height matches floor
+                _runtimeCamOffset.position = new Vector3(_runtimeCamOffset.position.x, 0f, _runtimeCamOffset.position.z);
+                _runtimeOriginHeightAdjusted = true;
+            }
+
+            _vrCam.transform.localPosition = hmdPos;
+            _vrCam.transform.localRotation = hmdRot;
+        }
+
         private void Update()
         {
             if (_vrCam == null)
                 _vrCam = Camera.main != null ? Camera.main : UnityEngine.Object.FindFirstObjectByType<Camera>();
+
+            UpdateRuntimeHeadPose();
 
             if (_dwellCooldownTimer > 0f)
                 _dwellCooldownTimer -= Time.unscaledDeltaTime;
@@ -379,6 +475,8 @@ namespace PsychophysicsVR.Tracking
             if (!Application.isPlaying) return;
             if (_vrCam == null)
                 _vrCam = Camera.main != null ? Camera.main : UnityEngine.Object.FindFirstObjectByType<Camera>();
+
+            UpdateRuntimeHeadPose();
 
             ControllerState right = ReadControllerState(isLeft: false);
             ControllerState left = ReadControllerState(isLeft: true);
@@ -1117,19 +1215,19 @@ namespace PsychophysicsVR.Tracking
         }
 
         /// <summary>
-        /// 5 Non-Coplanar 3D Calibration Stops well-distributed across X, Y, and Z depth inside
-        /// both the Pimax HMD optical sweet spot and D455C camera FOV.
+        /// 5 Non-Coplanar 3D Calibration Stops well-distributed across wide X, Y, and Z depth (+26cm Z baseline)
+        /// inside both the Pimax HMD optical sweet spot and D455C camera FOV.
         /// </summary>
         private static Vector3 GetGuidedStopLocalPosition(int stopIdx, bool isRight)
         {
             float s = isRight ? 1f : -1f;
             switch (stopIdx)
             {
-                case 0: return new Vector3(0.12f * s, -0.18f, 0.38f); // Stop 1: Center Chest Neutral
-                case 1: return new Vector3(0.14f * s, -0.15f, 0.56f); // Stop 2: Forward Depth Reach (+Z)
-                case 2: return new Vector3(0.28f * s, -0.02f, 0.44f); // Stop 3: Upper Outward Corner (+X, +Y)
-                case 3: return new Vector3(0.05f * s, -0.30f, 0.40f); // Stop 4: Lower Inward Rest (-X, -Y)
-                default: return new Vector3(0.26f * s, -0.22f, 0.52f);// Stop 5: Outer Mid-Depth Check (+X, +Z)
+                case 0: return new Vector3(0.12f * s, -0.18f, 0.34f); // Stop 1: Center Chest Near
+                case 1: return new Vector3(0.14f * s, -0.12f, 0.60f); // Stop 2: Far Forward Depth Reach (+26cm Z)
+                case 2: return new Vector3(0.32f * s, 0.02f, 0.44f);  // Stop 3: High Outward Corner (+X, +Y)
+                case 3: return new Vector3(0.02f * s, -0.32f, 0.38f); // Stop 4: Low Inward Rest (-X, -Y)
+                default: return new Vector3(0.30f * s, -0.22f, 0.58f);// Stop 5: Outer Far Depth Check (+X, +Z)
             }
         }
 
@@ -1608,7 +1706,7 @@ namespace PsychophysicsVR.Tracking
             {
                 string fStr = receiver.handFingersTracked ? "21-Fingers: ON" : "Arm Tracking";
                 string ctrlStr = $"R:{_rightQuality} L:{_leftQuality}";
-                _headerText.text = $"PIMAX + D455C v7.0  |  {fStr}  |  {ctrlStr}";
+                _headerText.text = $"PIMAX + D455C v7.1  |  {fStr}  |  {ctrlStr}";
             }
             if (_statusText != null && controller != null)
             {

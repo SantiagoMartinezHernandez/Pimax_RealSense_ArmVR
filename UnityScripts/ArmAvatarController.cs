@@ -771,9 +771,27 @@ namespace PsychophysicsVR.Tracking
                 return;
             }
 
-            SimilarityRegistrationResult reg = SimilarityRegistrationSolver.SolveHornUmeyamaIRLS(
-                camStops, vrStops, stopWeights, solveScale: true, minScale: 0.75f, maxScale: 1.35f
+            SimilarityRegistrationResult regUpright = SimilarityRegistrationSolver.SolveUprightYawPitchIRLS(
+                camStops, vrStops, stopWeights, solveScale: true, minScale: 0.88f, maxScale: 1.15f
             );
+            SimilarityRegistrationResult regFull = SimilarityRegistrationSolver.SolveHornUmeyamaIRLS(
+                camStops, vrStops, stopWeights, solveScale: true, minScale: 0.88f, maxScale: 1.15f
+            );
+
+            SimilarityRegistrationResult reg = regUpright;
+            bool usedFull6DOF = false;
+            if (regFull.Success)
+            {
+                Vector3 fullEuler = regFull.Rotation.eulerAngles;
+                float fullPitch = SignedAngle180(fullEuler.x);
+                float fullRoll = SignedAngle180(fullEuler.z);
+                if (Mathf.Abs(fullRoll) <= 15f && Mathf.Abs(fullPitch) <= 55f
+                    && (!regUpright.Success || regFull.RmsErrorMeters + 0.015f < regUpright.RmsErrorMeters))
+                {
+                    reg = regFull;
+                    usedFull6DOF = true;
+                }
+            }
 
             if (!reg.Success)
             {
@@ -782,16 +800,46 @@ namespace PsychophysicsVR.Tracking
                 return;
             }
 
+            if (reg.RmsErrorMeters > 0.15f)
+            {
+                CalibrationStatusMessage = $"Calibration rejected: high residual ({reg.RmsErrorMeters * 100f:F1}cm) — keep arm visible & retry.";
+                Debug.LogWarning("[ArmAvatarController] " + CalibrationStatusMessage);
+                return;
+            }
+
+            // Log per-stop residuals & transform diagnostics for researcher verification
+            for (int i = 0; i < camStops.Count; i++)
+            {
+                Vector3 predTracking = reg.Translation + (reg.Rotation * camStops[i]) * reg.Scale;
+                float errCm = Vector3.Distance(predTracking, vrStops[i]) * 100f;
+                Debug.Log($"[ExtrinsicCalib] Stop {i + 1}: err={errCm:F1}cm | cam={camStops[i]:F3} -> vr={vrStops[i]:F3}");
+            }
+
             // Apply calibrated physical D455C camera extrinsics into OpenXR Tracking Space
             receiver.ApplyExtrinsicCalibration(reg.Rotation, reg.Translation, reg.Scale);
 
-            // Calibrate physical upper & forearm bone lengths from metric D455C measurements
+            // Calibrate physical upper & forearm bone lengths from metric D455C measurements without truncating reach
             if (receiver.measuredUpperArmLengthMeters >= 0.18f && receiver.measuredForearmLengthMeters >= 0.16f)
             {
                 prototypeUpperArmLength = Mathf.Clamp(receiver.measuredUpperArmLengthMeters * reg.Scale, 0.22f, 0.38f);
                 prototypeForearmLength = Mathf.Clamp(receiver.measuredForearmLengthMeters * reg.Scale, 0.20f, 0.34f);
-                receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
             }
+
+            float maxCamReach = 0f;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                if (samples[i].HasRight) maxCamReach = Mathf.Max(maxCamReach, samples[i].RightCamRelWrist.magnitude);
+                if (samples[i].HasLeft) maxCamReach = Mathf.Max(maxCamReach, samples[i].LeftCamRelWrist.magnitude);
+            }
+            float minRequiredArm = Mathf.Min(0.72f, maxCamReach * reg.Scale * 1.04f);
+            float curTotalArm = prototypeUpperArmLength + prototypeForearmLength;
+            if (curTotalArm > 0.1f && curTotalArm < minRequiredArm)
+            {
+                float ratio = minRequiredArm / curTotalArm;
+                prototypeUpperArmLength *= ratio;
+                prototypeForearmLength *= ratio;
+            }
+            receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
 
             // Update fallback head-relative shoulder offsets for HUD/status continuity
             TrajectoryCalibSample finalSample = samples[samples.Count - 1];
@@ -846,8 +894,18 @@ namespace PsychophysicsVR.Tracking
             SavePersistentSettings();
 
             _calibrationFlashTimer = 4.0f;
-            CalibrationStatusMessage = $"Extrinsic Calibrated! RMS={reg.RmsErrorMeters * 100f:F1}cm (Max={reg.MaxErrorMeters * 100f:F1}cm) | s={reg.Scale:F2}x | {reg.PointCount} stops";
-            Debug.Log($"[ArmAvatarController] {CalibrationStatusMessage}");
+            string modeTag = usedFull6DOF ? "6DOF" : "Upright";
+            Vector3 finalEuler = reg.Rotation.eulerAngles;
+            CalibrationStatusMessage = $"Extrinsic ({modeTag}) RMS={reg.RmsErrorMeters * 100f:F1}cm (Max={reg.MaxErrorMeters * 100f:F1}cm) | s={reg.Scale:F2}x | YPR=({SignedAngle180(finalEuler.y):F0},{SignedAngle180(finalEuler.x):F0},{SignedAngle180(finalEuler.z):F0})";
+            Debug.Log($"[ArmAvatarController] {CalibrationStatusMessage} | Pos={reg.Translation:F3}");
+        }
+
+        private static float SignedAngle180(float deg)
+        {
+            deg %= 360f;
+            if (deg > 180f) deg -= 360f;
+            if (deg < -180f) deg += 360f;
+            return deg;
         }
 
         private static void CollectStopMedians(
@@ -1446,7 +1504,7 @@ namespace PsychophysicsVR.Tracking
                 ? (receiver.autoCalibrationLocked ? "<color=#66EEFF><b>AUTO-LOCKED</b></color>" : "<color=#FFEE66><b>AUTO-ALIGNING</b></color>")
                 : "<color=#CCCCCC><b>MANUAL</b></color>";
 
-            GUILayout.Label($"<b>Pimax + D455C v7.0 (Horn-Umeyama 5-Stop Extrinsic + Priority 6-DOF Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
+            GUILayout.Label($"<b>Pimax + D455C v7.1 (Gravity-Locked Extrinsic + 6-DOF Head & Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
             GUILayout.Label($"Status: <b>{CalibrationStatusMessage}</b>", labelStyle);
             GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [Grip/StickClick]=Recenter | [B/Y]=Mesh</color>", labelStyle);
 

@@ -675,5 +675,187 @@ namespace PsychophysicsVR.Tracking
             if (norm < 1e-8) return Quaternion.identity;
             return new Quaternion((float)(qx / norm), (float)(qy / norm), (float)(qz / norm), (float)(qw / norm));
         }
+
+        /// <summary>
+        /// Gravity-locked Upright (Yaw + Pitch, Roll = 0) 3D similarity solver with Huber IRLS.
+        /// Eliminates Roll overfitting on compact Z-span stop constellations so camera-to-shoulder
+        /// extrapolation remains rock-solid even with noisy stereo depth.
+        /// </summary>
+        public static SimilarityRegistrationResult SolveUprightYawPitchIRLS(
+            List<Vector3> camPts,
+            List<Vector3> vrPts,
+            List<float> baseWeights,
+            bool solveScale = true,
+            float minScale = 0.88f,
+            float maxScale = 1.15f)
+        {
+            SimilarityRegistrationResult result = new SimilarityRegistrationResult
+            {
+                Rotation = Quaternion.identity,
+                Translation = Vector3.zero,
+                Scale = 1.0f
+            };
+
+            if (camPts == null || vrPts == null || camPts.Count != vrPts.Count || camPts.Count < 4)
+            {
+                result.DiagnosticMessage = "Upright calibration failed: need at least 4 non-coplanar stop pairs.";
+                return result;
+            }
+
+            int n = camPts.Count;
+            result.PointCount = n;
+
+            Vector3 vMin = vrPts[0], vMax = vrPts[0];
+            for (int i = 1; i < n; i++)
+            {
+                vMin = Vector3.Min(vMin, vrPts[i]);
+                vMax = Vector3.Max(vMax, vrPts[i]);
+            }
+            result.VrSpanMeters = vMax - vMin;
+            if (result.VrSpanMeters.magnitude < 0.15f)
+            {
+                result.DiagnosticMessage = $"Upright calibration rejected: 3D controller span too small ({result.VrSpanMeters.magnitude * 100f:F1}cm).";
+                return result;
+            }
+
+            float[] weights = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                weights[i] = (baseWeights != null && i < baseWeights.Count) ? Mathf.Max(0.05f, baseWeights[i]) : 1.0f;
+            }
+
+            const float huberDelta = 0.035f;
+            Quaternion bestQ = Quaternion.identity;
+            float bestScale = 1.0f;
+            Vector3 bestT = Vector3.zero;
+            Vector3[] cCentered = new Vector3[n];
+            Vector3[] vCentered = new Vector3[n];
+
+            for (int pass = 0; pass < 3; pass++)
+            {
+                double wSum = 0.0;
+                Vector3 cBar = Vector3.zero;
+                Vector3 vBar = Vector3.zero;
+                for (int i = 0; i < n; i++)
+                {
+                    float w = weights[i];
+                    cBar += camPts[i] * w;
+                    vBar += vrPts[i] * w;
+                    wSum += w;
+                }
+                if (wSum < 1e-6)
+                {
+                    result.DiagnosticMessage = "Upright calibration failed: total sample weight is zero.";
+                    return result;
+                }
+                float invW = (float)(1.0 / wSum);
+                cBar *= invW;
+                vBar *= invW;
+
+                for (int i = 0; i < n; i++)
+                {
+                    cCentered[i] = camPts[i] - cBar;
+                    vCentered[i] = vrPts[i] - vBar;
+                }
+
+                float bestPitch = 0f;
+                float bestYaw = 0f;
+                double bestScore = double.NegativeInfinity;
+
+                for (int pInt = -55; pInt <= 55; pInt++)
+                {
+                    EvalPitchAndClosedFormYaw(pInt, cCentered, vCentered, weights, out double sc, out float yaw);
+                    if (sc > bestScore)
+                    {
+                        bestScore = sc;
+                        bestPitch = pInt;
+                        bestYaw = yaw;
+                    }
+                }
+
+                float coarsePitch = bestPitch;
+                for (int step = -10; step <= 10; step++)
+                {
+                    float p = coarsePitch + step * 0.1f;
+                    EvalPitchAndClosedFormYaw(p, cCentered, vCentered, weights, out double sc, out float yaw);
+                    if (sc > bestScore)
+                    {
+                        bestScore = sc;
+                        bestPitch = p;
+                        bestYaw = yaw;
+                    }
+                }
+
+                bestQ = Quaternion.Euler(bestPitch, bestYaw, 0f);
+
+                double num = 0.0, den = 0.0;
+                for (int i = 0; i < n; i++)
+                {
+                    float w = weights[i];
+                    Vector3 rc = bestQ * cCentered[i];
+                    num += w * Vector3.Dot(vCentered[i], rc);
+                    den += w * cCentered[i].sqrMagnitude;
+                }
+
+                bestScale = (solveScale && den > 1e-6)
+                    ? Mathf.Clamp((float)(num / den), minScale, maxScale)
+                    : 1.0f;
+
+                bestT = vBar - (bestQ * cBar) * bestScale;
+
+                if (pass < 2)
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        float bw = (baseWeights != null && i < baseWeights.Count) ? Mathf.Max(0.05f, baseWeights[i]) : 1.0f;
+                        Vector3 pred = bestT + (bestQ * camPts[i]) * bestScale;
+                        float err = Vector3.Distance(vrPts[i], pred);
+                        weights[i] = bw * (err <= huberDelta ? 1.0f : huberDelta / Mathf.Max(err, 1e-5f));
+                    }
+                }
+            }
+
+            double sqErrSum = 0.0;
+            float maxErr = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 pred = bestT + (bestQ * camPts[i]) * bestScale;
+                float err = Vector3.Distance(vrPts[i], pred);
+                sqErrSum += err * err;
+                if (err > maxErr) maxErr = err;
+            }
+
+            result.Success = true;
+            result.Rotation = bestQ;
+            result.Translation = bestT;
+            result.Scale = bestScale;
+            result.RmsErrorMeters = Mathf.Sqrt((float)(sqErrSum / n));
+            result.MaxErrorMeters = maxErr;
+            result.DiagnosticMessage = $"Upright OK (RMS={result.RmsErrorMeters * 100f:F1}cm, Max={maxErr * 100f:F1}cm, s={bestScale:F2}x)";
+            return result;
+        }
+
+        private static void EvalPitchAndClosedFormYaw(
+            float pitchDeg,
+            Vector3[] cCentered,
+            Vector3[] vCentered,
+            float[] weights,
+            out double score,
+            out float yawDeg)
+        {
+            Quaternion rx = Quaternion.Euler(pitchDeg, 0f, 0f);
+            double a = 0.0, b = 0.0, c = 0.0;
+            for (int i = 0; i < cCentered.Length; i++)
+            {
+                float w = weights[i];
+                Vector3 ap = rx * cCentered[i];
+                Vector3 vp = vCentered[i];
+                a += w * (vp.x * ap.x + vp.z * ap.z);
+                b += w * (vp.x * ap.z - vp.z * ap.x);
+                c += w * (vp.y * ap.y);
+            }
+            yawDeg = Mathf.Atan2((float)b, (float)a) * Mathf.Rad2Deg;
+            score = Math.Sqrt(a * a + b * b) + c;
+        }
     }
 }

@@ -3,6 +3,7 @@ using System;
 using System.Reflection;
 using UnityEditor;
 using UnityEditor.PackageManager;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 
 namespace PsychophysicsVR.Tracking
@@ -29,7 +30,24 @@ namespace PsychophysicsVR.Tracking
                 camGo.transform.position = new Vector3(0f, 1.2f, 0f);
             }
 
+            if (mainCam.transform.parent == null)
+            {
+                GameObject xrOriginGo = GameObject.Find("XR Origin") ?? GameObject.Find("XRRig") ?? new GameObject("XR Origin");
+                Transform camOffset = xrOriginGo.transform.Find("Camera Offset");
+                if (camOffset == null)
+                {
+                    GameObject offsetGo = new GameObject("Camera Offset");
+                    offsetGo.transform.SetParent(xrOriginGo.transform, false);
+                    offsetGo.transform.localPosition = new Vector3(0f, 1.2f, 0f);
+                    camOffset = offsetGo.transform;
+                }
+                mainCam.transform.SetParent(camOffset, false);
+                mainCam.transform.localPosition = Vector3.zero;
+                mainCam.transform.localRotation = Quaternion.identity;
+            }
+
             mainCam.nearClipPlane = 0.05f;
+            EnsureTrackedPoseDriver(mainCam.gameObject);
 
             GameObject rShoulderGo = GameObject.Find("RightShoulderAnchor") ?? new GameObject("RightShoulderAnchor");
             rShoulderGo.transform.SetParent(mainCam.transform.parent, true);
@@ -55,20 +73,81 @@ namespace PsychophysicsVR.Tracking
             vrUi.receiver = receiver;
 
             Selection.activeGameObject = managerGo;
+            EditorUtility.SetDirty(mainCam.gameObject);
             EditorUtility.SetDirty(receiver);
             EditorUtility.SetDirty(controller);
             EditorUtility.SetDirty(vrUi);
+            EditorSceneManager.MarkSceneDirty(mainCam.gameObject.scene);
 
-            Debug.Log("✅ [Psychophysics VR v7.0] Scene Setup & OpenXR Controller Profiles Ready!");
+            Debug.Log("✅ [Psychophysics VR v7.1] Scene Setup (XR Origin + Head Tracking + Extrinsic Calib) Ready!");
             EditorUtility.DisplayDialog(
-                "Psychophysics VR v7.0 Setup Complete!",
+                "Psychophysics VR v7.1 Setup Complete!",
+                "Setup complete! Press Ctrl+S to save your scene, then press Unity's Play (▶) button to start VR tracking.\n\n" +
                 "Ready with:\n" +
+                "• XR Origin -> Camera Offset + Automatic 6-DOF Head Tracking\n" +
                 "• Priority Always-Visible 6-DOF VR Controllers (BeforeRender Lock)\n" +
-                "• Zero-Keyboard 5-Stop Horn-Umeyama Extrinsic Calibration\n" +
-                "• 3-Second Gaze-Dwell Auto-Click In-Headset 3D Dashboard\n" +
-                "• Metric Stereo-Depth Hand Fusion + CDSO PD Joint Controller",
+                "• Gravity-Locked 5-Stop Extrinsic Calibration\n" +
+                "• 3-Second Gaze-Dwell In-Headset 3D Dashboard",
                 "Awesome!"
             );
+        }
+
+        private static void EnsureTrackedPoseDriver(GameObject camGo)
+        {
+            if (camGo == null) return;
+            foreach (MonoBehaviour mb in camGo.GetComponents<MonoBehaviour>())
+            {
+                if (mb != null && mb.GetType().Name.IndexOf("TrackedPoseDriver", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return;
+            }
+
+            try
+            {
+                Type inputSysTpd = null;
+                Type inputActionType = null;
+                Type inputActionPropType = null;
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (inputSysTpd == null) inputSysTpd = asm.GetType("UnityEngine.InputSystem.XR.TrackedPoseDriver");
+                    if (inputActionType == null) inputActionType = asm.GetType("UnityEngine.InputSystem.InputAction");
+                    if (inputActionPropType == null) inputActionPropType = asm.GetType("UnityEngine.InputSystem.InputActionProperty");
+                }
+
+                if (inputSysTpd != null && inputActionType != null && inputActionPropType != null)
+                {
+                    Component tpd = Undo.AddComponent(camGo, inputSysTpd);
+                    ConstructorInfo propCtor = inputActionPropType.GetConstructor(new[] { inputActionType });
+                    MethodInfo addBinding = inputActionType.GetMethod("AddBinding", new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
+                    if (propCtor != null && addBinding != null)
+                    {
+                        object posAct = Activator.CreateInstance(inputActionType, "CenterEyePos", null, "<XRHMD>/centerEyePosition", null);
+                        object rotAct = Activator.CreateInstance(inputActionType, "CenterEyeRot", null, "<XRHMD>/centerEyeRotation", null);
+                        PropertyInfo posProp = inputSysTpd.GetProperty("positionInput");
+                        PropertyInfo rotProp = inputSysTpd.GetProperty("rotationInput");
+                        if (posProp != null) posProp.SetValue(tpd, propCtor.Invoke(new[] { posAct }));
+                        if (rotProp != null) rotProp.SetValue(tpd, propCtor.Invoke(new[] { rotAct }));
+                    }
+                    Debug.Log("[Psychophysics VR] Added InputSystem TrackedPoseDriver to Main Camera.");
+                    return;
+                }
+            }
+            catch { }
+
+            try
+            {
+                Type legacyTpd = null;
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    legacyTpd = asm.GetType("UnityEngine.SpatialTracking.TrackedPoseDriver");
+                    if (legacyTpd != null) break;
+                }
+                if (legacyTpd != null)
+                {
+                    Undo.AddComponent(camGo, legacyTpd);
+                    Debug.Log("[Psychophysics VR] Added SpatialTracking TrackedPoseDriver to Main Camera.");
+                }
+            }
+            catch { }
         }
 
         [MenuItem("Psychophysics VR/Enable OpenXR Controller Profiles (Pimax / Oculus Touch)", false, 2)]

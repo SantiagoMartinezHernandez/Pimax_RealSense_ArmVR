@@ -389,7 +389,7 @@ namespace PsychophysicsVR.Tracking
             bool needLeft = !inCalib || (mode == ActiveArmMode.LeftArmOnly || mode == ActiveArmMode.BothArms);
 
             ApplyLiveControllerRenderState(right, isRight: true, needRight, inCalib);
-            ApplyLiveControllerRenderState(left, isLeft: false, needLeft, inCalib);
+            ApplyLiveControllerRenderState(left, isRight: false, needLeft, inCalib);
         }
 
         private void ApplyLiveControllerRenderState(ControllerState state, bool isRight, bool visible, bool requireVisible)
@@ -537,7 +537,7 @@ namespace PsychophysicsVR.Tracking
             ControllerState left = ReadControllerState(isLeft: true);
 
             ApplyLiveControllerRenderState(right, isRight: true, visible: true, requireVisible: true);
-            ApplyLiveControllerRenderState(left, isLeft: false, visible: true, requireVisible: true);
+            ApplyLiveControllerRenderState(left, isRight: false, visible: true, requireVisible: true);
 
             _ctrlPingTimer = 1.6f;
             if (right.IsLive6DOF && left.IsLive6DOF)
@@ -847,7 +847,7 @@ namespace PsychophysicsVR.Tracking
 
             // Priority: Always keep active controller crosshair visible (1:1 Live 6-DOF, Yellow 3-DOF, Red Disconnected)
             ApplyLiveControllerRenderState(right, isRight: true, needRight, requireVisible: true);
-            ApplyLiveControllerRenderState(left, isLeft: false, needLeft, requireVisible: true);
+            ApplyLiveControllerRenderState(left, isRight: false, needLeft, requireVisible: true);
 
             Vector3 rMarkerPos = _rightCtrlMarker != null ? _rightCtrlMarker.position : _cachedRightPos;
             Quaternion rMarkerRot = _rightCtrlMarker != null ? _rightCtrlMarker.rotation : _cachedRightRot;

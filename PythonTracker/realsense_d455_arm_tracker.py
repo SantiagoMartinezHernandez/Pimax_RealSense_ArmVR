@@ -64,7 +64,22 @@ def ensure_models():
         urllib.request.urlretrieve(HAND_MODEL_URL, HAND_MODEL_PATH)
 
 
-def start_realsense_with_best_profile(pipeline: rs.pipeline, prefer_low_bandwidth: bool = False):
+def _configure_realsense_sensor_options(dev):
+    """Apply pre-start sensor options to prevent Windows 11 FrameServer sync stalls."""
+    for sensor in dev.query_sensors():
+        if sensor.supports(rs.option.frames_queue_size):
+            try:
+                sensor.set_option(rs.option.frames_queue_size, 4)
+            except Exception:
+                pass
+        if sensor.supports(rs.option.global_time_enabled):
+            try:
+                sensor.set_option(rs.option.global_time_enabled, 0)
+            except Exception:
+                pass
+
+
+def start_realsense_with_best_profile(pipeline: rs.pipeline, profile_tier: int = 0):
     ctx = rs.context()
     devices = ctx.query_devices()
     if len(devices) == 0:
@@ -78,28 +93,36 @@ def start_realsense_with_best_profile(pipeline: rs.pipeline, prefer_low_bandwidt
     dev_name = dev.get_info(rs.camera_info.name) if dev.supports(rs.camera_info.name) else "Unknown RealSense"
     usb_type = dev.get_info(rs.camera_info.usb_type_descriptor) if dev.supports(rs.camera_info.usb_type_descriptor) else "Unknown"
     serial = dev.get_info(rs.camera_info.serial_number) if dev.supports(rs.camera_info.serial_number) else "Unknown"
+    fw_ver = dev.get_info(rs.camera_info.firmware_version) if dev.supports(rs.camera_info.firmware_version) else "Unknown"
 
-    print(f"[RealSense] Found Device: {dev_name} (S/N: {serial}) on USB {usb_type}")
+    print(f"[RealSense] Found Device: {dev_name} (S/N: {serial}, FW: {fw_ver}) on USB {usb_type}")
 
-    if prefer_low_bandwidth:
-        # Low USB-bandwidth profiles for mini-PCs (like ASUS ROG NUC) when sharing USB controller with Pimax VR
-        candidates = [
-            (640, 480, 640, 480, 30),
-            (640, 360, 640, 360, 30),
-            (480, 270, 640, 480, 30),
-            (424, 240, 424, 240, 30),
-            (640, 480, 640, 480, 15),
-        ]
-    else:
+    effective_tier = int(profile_tier)
+    if str(usb_type).startswith("2"):
+        print("[RealSense] WARNING: USB 2.x connection detected! Forcing lower-bandwidth <=30 FPS tier.")
+        effective_tier = max(effective_tier, 1)
+
+    _configure_realsense_sensor_options(dev)
+
+    if effective_tier <= 0:
+        # Tier 0: High-bandwidth USB 3.2
         candidates = [
             (640, 480, 640, 480, 60),
-            (848, 480, 848, 480, 60),
-            (640, 360, 640, 360, 60),
             (640, 480, 640, 480, 30),
-            (848, 480, 848, 480, 30),
-            (848, 480, 1280, 720, 30),
-            (640, 360, 640, 360, 30),
+            (424, 240, 424, 240, 30),
+        ]
+    elif effective_tier == 1:
+        # Tier 1: ROG NUC / Shared USB 3.2 Safe
+        candidates = [
+            (640, 480, 640, 480, 30),
             (480, 270, 640, 480, 30),
+            (424, 240, 424, 240, 30),
+        ]
+    else:
+        # Tier 2: Ultra-low-bandwidth / USB 2.1 rescue
+        candidates = [
+            (424, 240, 424, 240, 15),
+            (640, 480, 640, 480, 15),
             (424, 240, 424, 240, 30),
         ]
 
@@ -109,56 +132,57 @@ def start_realsense_with_best_profile(pipeline: rs.pipeline, prefer_low_bandwidt
         cfg.enable_stream(rs.stream.depth, dw, dh, rs.format.z16, fps)
         cfg.enable_stream(rs.stream.color, cw, ch, rs.format.bgr8, fps)
         if cfg.can_resolve(pipeline):
-            print(f"[RealSense] Selected stream profile: Depth {dw}x{dh} + Color {cw}x{ch} @ {fps} FPS")
-            return pipeline.start(cfg)
+            print(f"[RealSense] Tier {effective_tier} profile: Depth {dw}x{dh} + Color {cw}x{ch} @ {fps} FPS")
+            return pipeline.start(cfg), effective_tier
 
     cfg = rs.config()
     cfg.enable_device(serial)
     cfg.enable_stream(rs.stream.depth)
     cfg.enable_stream(rs.stream.color, rs.format.bgr8)
-    return pipeline.start(cfg)
+    return pipeline.start(cfg), effective_tier
 
 
-def start_and_verify_first_frame(pipeline: rs.pipeline):
+def _hardware_reset_first_device():
+    print("[RealSense] Performing USB Hardware Reset on D455C sensor (waiting 4.5s to re-enumerate)...")
+    try:
+        ctx = rs.context()
+        if len(ctx.query_devices()) > 0:
+            ctx.query_devices()[0].hardware_reset()
+            time.sleep(4.5)
+    except Exception as reset_err:
+        print(f"[RealSense] Hardware reset warning: {reset_err}")
+
+
+def start_and_verify_first_frame(pipeline: rs.pipeline, start_tier: int = 0):
     """
-    Starts the RealSense pipeline and waits up to 5000ms for the first frame.
-    If the USB controller on a NUC/Laptop drops frames at 60 FPS (due to sharing bandwidth
-    with a VR headset) or if the sensor is locked from a previous run, automatically
-    performs a hardware reset / falls back to a 30 FPS low-bandwidth USB profile!
+    Starts the RealSense pipeline and verifies 5 consecutive Depth+Color frames
+    to catch the Windows 11 / ROG NUC '1-frame then stall' bug immediately during startup.
+    Automatically hardware-resets and steps down bandwidth tiers (0 -> 1 -> 2).
     """
-    for attempt in range(3):
-        low_bw = (attempt >= 1)
-        profile = start_realsense_with_best_profile(pipeline, prefer_low_bandwidth=low_bw)
+    for tier in range(int(start_tier), 3):
+        profile, effective_tier = start_realsense_with_best_profile(pipeline, profile_tier=tier)
         try:
-            print("[RealSense] Waiting for sensor warmup and first frame (up to 5s)...")
-            frames = pipeline.wait_for_frames(timeout_ms=5000)
-            if frames:
-                print("[RealSense] First frame received successfully!")
-                return profile
+            print(f"[RealSense] Verifying 5 consecutive frames on Tier {effective_tier}...")
+            for f_idx in range(5):
+                frames = pipeline.wait_for_frames(timeout_ms=3000)
+                if not frames or not frames.get_depth_frame() or not frames.get_color_frame():
+                    raise RuntimeError(f"Incomplete frameset at warmup frame {f_idx + 1}/5")
+            print(f"[RealSense] Stream verified healthy (5/5 frames) on Tier {effective_tier}!")
+            return profile, effective_tier
         except RuntimeError as e:
-            print(f"[RealSense] Warmup timeout on attempt {attempt + 1}: {e}")
+            print(f"[RealSense] Warmup/stream check failed on Tier {effective_tier}: {e}")
             try:
                 pipeline.stop()
             except Exception:
                 pass
-
-            if attempt == 1:
-                print("[RealSense] Performing USB Hardware Reset on D455C sensor (waiting 4 seconds to re-enumerate)...")
-                try:
-                    ctx = rs.context()
-                    if len(ctx.query_devices()) > 0:
-                        ctx.query_devices()[0].hardware_reset()
-                        time.sleep(4.5)
-                except Exception as reset_err:
-                    print(f"[RealSense] Hardware reset warning: {reset_err}")
-            else:
-                print("[RealSense] Retrying with lower USB-bandwidth 30 FPS profile (ideal when sharing USB hub with Pimax VR)...")
-                time.sleep(1.0)
+            _hardware_reset_first_device()
 
     raise RuntimeError(
-        "RealSense D455C started but could not deliver frames over USB!\n"
-        "On ASUS ROG NUC: Move the D455C to the FRONT USB 3.2 port (or Thunderbolt USB-C port) "
-        "so it does not share the rear USB root hub with the Pimax Crystal headset."
+        "RealSense D455C could not sustain 5 consecutive frames across all bandwidth tiers!\n"
+        "On ASUS ROG NUC / Windows 11:\n"
+        "  1. Plug into a FRONT USB 3.2 or Thunderbolt port using a certified 5Gbps/10Gbps USB 3.2 cable.\n"
+        "  2. Run 'Restart-Service FrameServer' as Administrator (or close Pimax Play passthrough / lingering python.exe).\n"
+        "  3. Check Windows Settings -> Privacy & security -> Camera ('Camera access' & 'Let desktop apps access your camera' ON)."
     )
 
 
@@ -643,19 +667,10 @@ def run_realsense_pipeline():
     )
 
     pipeline = rs.pipeline()
-    profile = start_and_verify_first_frame(pipeline)
+    profile, current_tier = start_and_verify_first_frame(pipeline, start_tier=0)
 
     depth_sensor = profile.get_device().first_depth_sensor()
     depth_scale = depth_sensor.get_depth_scale()
-
-    # Keep frames_queue_size >= 4 so librealsense's Depth+Color hardware syncer never drops
-    # a frame before its timestamp-matched partner arrives on Intel Core Ultra / ROG NUC USB controllers!
-    for sensor in profile.get_device().query_sensors():
-        if sensor.supports(rs.option.frames_queue_size):
-            try:
-                sensor.set_option(rs.option.frames_queue_size, 4)
-            except Exception:
-                pass
 
     align = rs.align(rs.stream.color)
 
@@ -667,6 +682,7 @@ def run_realsense_pipeline():
     fps_timer = time.perf_counter()
     measured_fps = 0.0
     last_ts = -1
+    consecutive_timeouts = 0
     draw_overlay = SHOW_DEBUG_WINDOW
     mode_names = ["RIGHT ARM ONLY", "LEFT ARM ONLY", "BOTH ARMS"]
 
@@ -679,8 +695,21 @@ def run_realsense_pipeline():
                 try:
                     frames = pipeline.wait_for_frames(timeout_ms=3000)
                 except RuntimeError as wait_err:
-                    print(f"[RealSense] Frame sync hiccup ({wait_err}), continuing...")
+                    consecutive_timeouts += 1
+                    print(f"[RealSense] Frame sync hiccup #{consecutive_timeouts} ({wait_err})")
+                    if consecutive_timeouts >= 2:
+                        print("[RealSense] Stream stalled! Performing self-healing hardware reset & tier step-down...")
+                        try:
+                            pipeline.stop()
+                        except Exception:
+                            pass
+                        _hardware_reset_first_device()
+                        current_tier = min(current_tier + 1, 2)
+                        profile, current_tier = start_and_verify_first_frame(pipeline, start_tier=current_tier)
+                        depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
+                        consecutive_timeouts = 0
                     continue
+                consecutive_timeouts = 0
                 aligned_frames = align.process(frames)
 
                 depth_frame = aligned_frames.get_depth_frame()

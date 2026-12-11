@@ -97,9 +97,13 @@ def start_realsense_with_best_profile(pipeline: rs.pipeline, profile_tier: int =
 
     print(f"[RealSense] Found Device: {dev_name} (S/N: {serial}, FW: {fw_ver}) on USB {usb_type}")
 
+    is_usb2 = str(usb_type).startswith("2")
     effective_tier = int(profile_tier)
-    if str(usb_type).startswith("2"):
-        print("[RealSense] WARNING: USB 2.x connection detected! Forcing lower-bandwidth <=30 FPS tier.")
+    if is_usb2:
+        print(
+            "[RealSense] WARNING: USB 2.1 connection detected! "
+            "Flip the USB-C plug 180 deg on the D455 or move to a BLUE/USB-C 3.2 port for USB 3.2 speed."
+        )
         effective_tier = max(effective_tier, 1)
 
     _configure_realsense_sensor_options(dev)
@@ -109,21 +113,31 @@ def start_realsense_with_best_profile(pipeline: rs.pipeline, profile_tier: int =
         candidates = [
             (640, 480, 640, 480, 60),
             (640, 480, 640, 480, 30),
-            (424, 240, 424, 240, 30),
+            (480, 270, 424, 240, 30),
         ]
     elif effective_tier == 1:
-        # Tier 1: ROG NUC / Shared USB 3.2 Safe
-        candidates = [
-            (640, 480, 640, 480, 30),
-            (480, 270, 640, 480, 30),
-            (424, 240, 424, 240, 30),
-        ]
+        # Tier 1: ROG NUC / Shared USB 3.2 Safe or USB 2.1 attempt 1
+        if is_usb2:
+            candidates = [
+                (480, 270, 424, 240, 30),
+                (480, 270, 640, 360, 15),
+                (640, 480, 640, 480, 30),
+                (424, 240, 424, 240, 30),
+            ]
+        else:
+            candidates = [
+                (640, 480, 640, 480, 30),
+                (480, 270, 640, 480, 30),
+                (424, 240, 424, 240, 30),
+            ]
     else:
-        # Tier 2: Ultra-low-bandwidth / USB 2.1 rescue
+        # Tier 2: USB 2.1 ultra-low-bandwidth rescue (native D455 480x270 depth + 424x240 color)
         candidates = [
-            (424, 240, 424, 240, 15),
+            (480, 270, 424, 240, 15),
+            (480, 270, 424, 240, 6),
+            (424, 240, 424, 240, 6),
+            (480, 270, 640, 480, 6),
             (640, 480, 640, 480, 15),
-            (424, 240, 424, 240, 30),
         ]
 
     for dw, dh, cw, ch, fps in candidates:
@@ -153,14 +167,79 @@ def _hardware_reset_first_device():
         print(f"[RealSense] Hardware reset warning: {reset_err}")
 
 
+def _diagnose_single_streams():
+    """Runs a 2.5s Depth-only vs Color-only probe to isolate USB power vs Windows FrameServer locks."""
+    print("[RealSense Diagnostic] Probing single-stream Depth vs Color independently...")
+    depth_ok = False
+    color_ok = False
+
+    def _probe(is_depth: bool):
+        p = rs.pipeline()
+        cfg = rs.config()
+        try:
+            ctx = rs.context()
+            devs = ctx.query_devices()
+            if len(devs) == 0:
+                return False
+            serial = devs[0].get_info(rs.camera_info.serial_number)
+            cfg.enable_device(serial)
+            if is_depth:
+                cfg.enable_stream(rs.stream.depth, 480, 270, rs.format.z16, 15)
+                if not cfg.can_resolve(p):
+                    cfg = rs.config()
+                    cfg.enable_device(serial)
+                    cfg.enable_stream(rs.stream.depth)
+            else:
+                cfg.enable_stream(rs.stream.color, 424, 240, rs.format.bgr8, 15)
+                if not cfg.can_resolve(p):
+                    cfg = rs.config()
+                    cfg.enable_device(serial)
+                    cfg.enable_stream(rs.stream.color, 640, 480, rs.format.bgr8, 15)
+                    if not cfg.can_resolve(p):
+                        cfg = rs.config()
+                        cfg.enable_device(serial)
+                        cfg.enable_stream(rs.stream.color, rs.format.bgr8)
+            p.start(cfg)
+            f = p.wait_for_frames(timeout_ms=2500)
+            ok = bool(f.get_depth_frame() if is_depth else f.get_color_frame())
+            p.stop()
+            return ok
+        except Exception as ex:
+            print(f"[RealSense Diagnostic] {'Depth' if is_depth else 'Color'}-only probe failed: {ex}")
+            try:
+                p.stop()
+            except Exception:
+                pass
+            return False
+
+    depth_ok = _probe(True)
+    color_ok = _probe(False)
+    if depth_ok and not color_ok:
+        verdict = "VERDICT: Depth OK, RGB Color BLOCKED -> Windows Privacy/FrameServer or another app is locking the RGB camera! Run 'Restart-Service FrameServer -Force' as Admin & enable Camera Privacy."
+    elif color_ok and not depth_ok:
+        verdict = "VERDICT: RGB Color OK, Depth FAILED -> USB 2.1 brownout/IR projector power or Depth driver issue. Use a BLUE USB 3.2 port or flip USB-C plug 180 deg."
+    elif depth_ok and color_ok:
+        verdict = "VERDICT: Single streams work individually, dual-stream starved -> USB 2.1 bandwidth limit! Flip USB-C plug 180 deg on D455 or use a certified USB 3.2 port/cable."
+    else:
+        verdict = "VERDICT: BOTH Depth & Color failed -> USB cable/port deadlocked or Windows FrameServer wedged. Unplug camera, run 'Restart-Service FrameServer -Force' (or reboot), and try another cable/port."
+    print(f"[RealSense Diagnostic] {verdict}")
+    return verdict
+
+
 def start_and_verify_first_frame(pipeline: rs.pipeline, start_tier: int = 0):
     """
     Starts the RealSense pipeline and verifies 5 consecutive Depth+Color frames
     to catch the Windows 11 / ROG NUC '1-frame then stall' bug immediately during startup.
-    Automatically hardware-resets and steps down bandwidth tiers (0 -> 1 -> 2).
+    Automatically hardware-resets and advances tiers (never repeating the same tier).
     """
-    for tier in range(int(start_tier), 3):
+    tier = int(start_tier)
+    tried_tiers = set()
+    while tier <= 2:
+        if tier in tried_tiers:
+            tier += 1
+            continue
         profile, effective_tier = start_realsense_with_best_profile(pipeline, profile_tier=tier)
+        tried_tiers.add(effective_tier)
         try:
             print(f"[RealSense] Verifying 5 consecutive frames on Tier {effective_tier}...")
             for f_idx in range(5):
@@ -176,13 +255,12 @@ def start_and_verify_first_frame(pipeline: rs.pipeline, start_tier: int = 0):
             except Exception:
                 pass
             _hardware_reset_first_device()
+            tier = effective_tier + 1
 
+    verdict = _diagnose_single_streams()
     raise RuntimeError(
         "RealSense D455C could not sustain 5 consecutive frames across all bandwidth tiers!\n"
-        "On ASUS ROG NUC / Windows 11:\n"
-        "  1. Plug into a FRONT USB 3.2 or Thunderbolt port using a certified 5Gbps/10Gbps USB 3.2 cable.\n"
-        "  2. Run 'Restart-Service FrameServer' as Administrator (or close Pimax Play passthrough / lingering python.exe).\n"
-        "  3. Check Windows Settings -> Privacy & security -> Camera ('Camera access' & 'Let desktop apps access your camera' ON)."
+        f"{verdict}"
     )
 
 

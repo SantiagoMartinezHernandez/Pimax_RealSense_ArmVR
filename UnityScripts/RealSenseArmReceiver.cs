@@ -67,6 +67,17 @@ namespace PsychophysicsVR.Tracking
         [Range(1.0f, 10.0f)]
         public float kalmanVelocityDamping = 3.5f;
 
+        [Header("v7.3 Low-Latency Turbo Mode")]
+        public bool lowLatencyTurboMode = true;
+
+        [Tooltip("Forward kinematic velocity lead prediction (ms) to cancel camera + inference delay on brisk reaches.")]
+        [Range(0f, 55f)]
+        public float turboVelocityLeadMs = 30f;
+
+        [Tooltip("Widened Huber innovation radius (m) during Turbo mode so fast swings do not hit a speed wall.")]
+        [Range(0.08f, 0.40f)]
+        public float turboHuberRadius = 0.28f;
+
         // Legacy fields kept serialized for compatibility
         [HideInInspector] public float filterMinCutoff = 2.2f;
         [HideInInspector] public float filterBeta = 0.22f;
@@ -82,6 +93,22 @@ namespace PsychophysicsVR.Tracking
         public int packetsReceivedCount;
         public int remotePythonArmMode = -1;
         public bool autoCalibrationLocked;
+        public float pythonPipelineLatencyMs;
+        public float udpPacketRateHz;
+        public float packetAgeMs;
+        public float rightWristSpeedMps;
+        public float leftWristSpeedMps;
+
+        public bool HasPendingUdpPacket
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _newPacketAvailable;
+                }
+            }
+        }
 
         // Right Arm filtered joint positions in Unity World Space (updated at full VR frame rate)
         public Vector3 ShoulderPos { get; private set; }
@@ -129,6 +156,10 @@ namespace PsychophysicsVR.Tracking
         private bool _rawLeftHandActive;
         private float _rawLeftConfidence;
         private int _rawPythonArmMode = -1;
+        private float _rawPythonLatencyMs;
+        private long _lastPacketTicksUtc;
+        private float _emaPacketIntervalMs = 16.7f;
+        private float _lastFilterStepTime = -1f;
         private bool _hasDualArmPacket;
         private bool _newPacketAvailable;
 
@@ -216,9 +247,22 @@ namespace PsychophysicsVR.Tracking
 
         private void ApplyKalmanTuning(KalmanFilter3D kf, float velMultiplier)
         {
-            kf.processNoiseVel = kalmanProcessNoiseVel * velMultiplier;
-            kf.measurementNoiseBase = kalmanMeasurementNoiseBase;
-            kf.velocityDampingRate = kalmanVelocityDamping;
+            if (lowLatencyTurboMode)
+            {
+                kf.enableAdaptiveTurbo = true;
+                kf.processNoiseVel = Mathf.Max(kalmanProcessNoiseVel, 10.0f) * velMultiplier;
+                kf.measurementNoiseBase = kalmanMeasurementNoiseBase;
+                kf.velocityDampingRate = 1.4f;
+                kf.huberInnovationRadius = turboHuberRadius;
+            }
+            else
+            {
+                kf.enableAdaptiveTurbo = false;
+                kf.processNoiseVel = kalmanProcessNoiseVel * velMultiplier;
+                kf.measurementNoiseBase = kalmanMeasurementNoiseBase;
+                kf.velocityDampingRate = kalmanVelocityDamping;
+                kf.huberInnovationRadius = velMultiplier > 1.05f ? 0.10f : 0.08f;
+            }
         }
 
         private Vector3 ConvertRealSenseToUnityLocal(Vector3 rsPt)
@@ -302,14 +346,64 @@ namespace PsychophysicsVR.Tracking
 
         private void Update()
         {
+            float now = Time.unscaledTime;
+            float dt = (_lastFilterStepTime < 0f)
+                ? Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f)
+                : Mathf.Clamp(now - _lastFilterStepTime, 0.0005f, 0.05f);
+            _lastFilterStepTime = now;
+            StepFiltersAndProject(dt);
+        }
+
+        /// <summary>
+        /// Called in Application.onBeforeRender to ingest late-arriving UDP packets or advance Kalman
+        /// velocity lead right before the Pimax HMD scanout, eliminating up to 1 full VR frame of lag.
+        /// </summary>
+        public bool RefreshForBeforeRender()
+        {
+            float now = Time.unscaledTime;
+            float subDt = _lastFilterStepTime < 0f ? 0f : (now - _lastFilterStepTime);
+            bool hasPending = HasPendingUdpPacket;
+            if (!hasPending && subDt < 0.002f)
+                return false;
+
+            _lastFilterStepTime = now;
+            StepFiltersAndProject(Mathf.Clamp(subDt, 0.0005f, 0.03f));
+            return true;
+        }
+
+        private void StepFiltersAndProject(float dt)
+        {
             SyncKalmanParams();
+
+            for (int i = 0; i < 21; i++)
+            {
+                if (lowLatencyTurboMode)
+                {
+                    _fingerFilters[i].minCutoff = 5.2f;
+                    _fingerFilters[i].beta = 0.65f;
+                    _fingerFilters[i].maxSpeedMetersPerSec = 8.0f;
+                    _leftFingerFilters[i].minCutoff = 5.2f;
+                    _leftFingerFilters[i].beta = 0.65f;
+                    _leftFingerFilters[i].maxSpeedMetersPerSec = 8.0f;
+                }
+                else
+                {
+                    _fingerFilters[i].minCutoff = 3.2f;
+                    _fingerFilters[i].beta = 0.25f;
+                    _fingerFilters[i].maxSpeedMetersPerSec = 4.0f;
+                    _leftFingerFilters[i].minCutoff = 3.2f;
+                    _leftFingerFilters[i].beta = 0.25f;
+                    _leftFingerFilters[i].maxSpeedMetersPerSec = 4.0f;
+                }
+            }
 
             if (_vrCam == null)
                 _vrCam = Camera.main;
 
             Vector3 s, e, w, idx, pky, oppS;
             Vector3 ls, le, lw, lidx, lpky;
-            float conf, lConf, depthRatio;
+            float conf, lConf, depthRatio, rawPyLat, emaIntervalMs;
+            long pktTicks;
             bool handActive, lHandActive, hasDual, hasNew;
 
             lock (_lock)
@@ -334,13 +428,21 @@ namespace PsychophysicsVR.Tracking
                 lHandActive = _rawLeftHandActive;
                 hasDual = _hasDualArmPacket;
                 remotePythonArmMode = _rawPythonArmMode;
+                rawPyLat = _rawPythonLatencyMs;
+                pktTicks = _lastPacketTicksUtc;
+                emaIntervalMs = _emaPacketIntervalMs;
 
                 _newPacketAvailable = false;
             }
 
+            if (pktTicks > 0)
+            {
+                packetAgeMs = Mathf.Clamp((float)((DateTime.UtcNow.Ticks - pktTicks) / (double)TimeSpan.TicksPerMillisecond), 0f, 500f);
+                udpPacketRateHz = 1000f / Mathf.Max(4f, emaIntervalMs);
+            }
+
             if (!hasNew && trackingConfidence <= 0f && leftTrackingConfidence <= 0f) return;
 
-            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
             float now = Time.unscaledTime;
 
             // --- 1. Predict Continuously at 90/120 Hz VR Frame Rate (Zero Sample-and-Hold Staircase!) ---
@@ -361,6 +463,12 @@ namespace PsychophysicsVR.Tracking
             if (hasNew)
             {
                 packetsReceivedCount++;
+                if (rawPyLat > 0.01f)
+                {
+                    pythonPipelineLatencyMs = pythonPipelineLatencyMs <= 0.01f
+                        ? rawPyLat
+                        : Mathf.Lerp(pythonPipelineLatencyMs, rawPyLat, 0.25f);
+                }
                 trackingConfidence = conf;
                 leftTrackingConfidence = hasDual ? lConf : conf;
                 depthSensorValidRatio = depthRatio;
@@ -441,11 +549,14 @@ namespace PsychophysicsVR.Tracking
                 }
             }
 
-            // --- 4. Compute Camera-Space Filtered Coordinates & Project Into Unity World Space ---
+            // --- 4. Compute Un-Predicted Camera-Space Coordinates (for Exact Static 5-Stop Calibration) ---
             Vector3 predRelElbow = _kalmanRelElbow.Position;
             Vector3 predRelWrist = _kalmanRelWrist.Position;
             Vector3 predRelIndex = _kalmanRelIndex.Position;
             Vector3 predRelPinky = _kalmanRelPinky.Position;
+
+            rightWristSpeedMps = _kalmanRelWrist.Velocity.magnitude;
+            leftWristSpeedMps = _leftKalmanRelWrist.Initialized ? _leftKalmanRelWrist.Velocity.magnitude : rightWristSpeedMps;
 
             LocalShoulderToWrist = predRelWrist;
             LocalOppositeToActiveShoulder = _kalmanChestAxis.Position;
@@ -458,17 +569,30 @@ namespace PsychophysicsVR.Tracking
             Vector3 camRPky = camRS + predRelPinky;
             CamRightPalmPos = ComputeAnatomicalPalmCenter(CamRightWristPos, CamRightElbowPos, camRIdx, camRPky);
 
+            // Live world projection uses damped velocity lead prediction when Turbo Mode is enabled
+            float leadSec = lowLatencyTurboMode ? (turboVelocityLeadMs * 0.001f) : 0f;
+            Vector3 leadRelElbow = _kalmanRelElbow.PredictLead(leadSec * 0.7f);
+            Vector3 leadRelWrist = _kalmanRelWrist.PredictLead(leadSec);
+            Vector3 leadRelIndex = _kalmanRelIndex.PredictLead(leadSec);
+            Vector3 leadRelPinky = _kalmanRelPinky.PredictLead(leadSec);
+
             Vector3 lPredElbow = _leftKalmanRelElbow.Position;
             Vector3 lPredWrist = _leftKalmanRelWrist.Position;
             Vector3 lPredIndex = _leftKalmanRelIndex.Position;
             Vector3 lPredPinky = _leftKalmanRelPinky.Position;
 
+            Vector3 lLeadElbow = _leftKalmanRelElbow.PredictLead(leadSec * 0.7f);
+            Vector3 lLeadWrist = _leftKalmanRelWrist.PredictLead(leadSec);
+            Vector3 lLeadIndex = _leftKalmanRelIndex.PredictLead(leadSec);
+            Vector3 lLeadPinky = _leftKalmanRelPinky.PredictLead(leadSec);
+
+            Vector3 camLS = _kalmanCamLeftShoulder.Initialized
+                ? _kalmanCamLeftShoulder.Position
+                : (camRS - _kalmanChestAxis.Position);
+
             if (_leftKalmanRelWrist.Initialized)
             {
                 LocalLeftShoulderToWrist = lPredWrist;
-                Vector3 camLS = _kalmanCamLeftShoulder.Initialized
-                    ? _kalmanCamLeftShoulder.Position
-                    : (camRS - _kalmanChestAxis.Position);
                 CamLeftShoulderPos = camLS;
                 CamLeftElbowPos = camLS + lPredElbow;
                 CamLeftWristPos = camLS + lPredWrist;
@@ -481,10 +605,10 @@ namespace PsychophysicsVR.Tracking
             {
                 Quaternion camToWorldRot = GetExtrinsicCameraToWorldRotation();
                 ShoulderPos = TransformCameraPointToWorld(CamRightShoulderPos);
-                ElbowPos = TransformCameraPointToWorld(CamRightElbowPos);
-                WristPos = TransformCameraPointToWorld(CamRightWristPos);
-                IndexPos = TransformCameraPointToWorld(camRIdx);
-                PinkyPos = TransformCameraPointToWorld(camRPky);
+                ElbowPos = TransformCameraPointToWorld(camRS + leadRelElbow);
+                WristPos = TransformCameraPointToWorld(camRS + leadRelWrist);
+                IndexPos = TransformCameraPointToWorld(camRS + leadRelIndex);
+                PinkyPos = TransformCameraPointToWorld(camRS + leadRelPinky);
 
                 if (handFingersTracked)
                 {
@@ -499,10 +623,10 @@ namespace PsychophysicsVR.Tracking
                 if (_leftKalmanRelWrist.Initialized)
                 {
                     LeftShoulderPos = TransformCameraPointToWorld(CamLeftShoulderPos);
-                    LeftElbowPos = TransformCameraPointToWorld(CamLeftElbowPos);
-                    LeftWristPos = TransformCameraPointToWorld(CamLeftWristPos);
-                    LeftIndexPos = TransformCameraPointToWorld(CamLeftShoulderPos + lPredIndex);
-                    LeftPinkyPos = TransformCameraPointToWorld(CamLeftShoulderPos + lPredPinky);
+                    LeftElbowPos = TransformCameraPointToWorld(camLS + lLeadElbow);
+                    LeftWristPos = TransformCameraPointToWorld(camLS + lLeadWrist);
+                    LeftIndexPos = TransformCameraPointToWorld(camLS + lLeadIndex);
+                    LeftPinkyPos = TransformCameraPointToWorld(camLS + lLeadPinky);
 
                     if (leftHandFingersTracked)
                     {
@@ -524,10 +648,10 @@ namespace PsychophysicsVR.Tracking
                 Vector3 worldLeftShoulder = leftAvatarShoulderAnchor != null ? leftAvatarShoulderAnchor.position : worldRightShoulder + new Vector3(-0.34f, 0f, 0f);
 
                 ShoulderPos = worldRightShoulder;
-                ElbowPos = worldRightShoulder + yawRot * (predRelElbow * armScale);
-                WristPos = worldRightShoulder + yawRot * (predRelWrist * armScale);
-                IndexPos = worldRightShoulder + yawRot * (predRelIndex * armScale);
-                PinkyPos = worldRightShoulder + yawRot * (predRelPinky * armScale);
+                ElbowPos = worldRightShoulder + yawRot * (leadRelElbow * armScale);
+                WristPos = worldRightShoulder + yawRot * (leadRelWrist * armScale);
+                IndexPos = worldRightShoulder + yawRot * (leadRelIndex * armScale);
+                PinkyPos = worldRightShoulder + yawRot * (leadRelPinky * armScale);
 
                 if (handFingersTracked)
                 {
@@ -542,10 +666,10 @@ namespace PsychophysicsVR.Tracking
                 if (_leftKalmanRelWrist.Initialized)
                 {
                     LeftShoulderPos = worldLeftShoulder;
-                    LeftElbowPos = worldLeftShoulder + yawRot * (lPredElbow * armScale);
-                    LeftWristPos = worldLeftShoulder + yawRot * (lPredWrist * armScale);
-                    LeftIndexPos = worldLeftShoulder + yawRot * (lPredIndex * armScale);
-                    LeftPinkyPos = worldLeftShoulder + yawRot * (lPredPinky * armScale);
+                    LeftElbowPos = worldLeftShoulder + yawRot * (lLeadElbow * armScale);
+                    LeftWristPos = worldLeftShoulder + yawRot * (lLeadWrist * armScale);
+                    LeftIndexPos = worldLeftShoulder + yawRot * (lLeadIndex * armScale);
+                    LeftPinkyPos = worldLeftShoulder + yawRot * (lLeadPinky * armScale);
 
                     if (leftHandFingersTracked)
                     {
@@ -653,8 +777,21 @@ namespace PsychophysicsVR.Tracking
                             lHandAct = BitConverter.ToSingle(data, 400) > 0.5f;
                         }
 
+                        float pyLat = data.Length >= 664 ? BitConverter.ToSingle(data, 660) : 0f;
+                        long nowTicks = DateTime.UtcNow.Ticks;
+
                         lock (_lock)
                         {
+                            if (_lastPacketTicksUtc > 0)
+                            {
+                                float intervalMs = (float)((nowTicks - _lastPacketTicksUtc) / (double)TimeSpan.TicksPerMillisecond);
+                                if (intervalMs >= 4f && intervalMs <= 250f)
+                                {
+                                    _emaPacketIntervalMs = Mathf.Lerp(_emaPacketIntervalMs, intervalMs, 0.2f);
+                                }
+                            }
+                            _lastPacketTicksUtc = nowTicks;
+                            _rawPythonLatencyMs = pyLat;
                             _rawShoulder = s;
                             _rawElbow = e;
                             _rawWrist = w;

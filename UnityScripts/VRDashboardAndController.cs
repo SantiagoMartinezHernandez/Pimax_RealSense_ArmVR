@@ -1780,15 +1780,18 @@ namespace PsychophysicsVR.Tracking
             {
                 string fStr = receiver.handFingersTracked ? "21-Fingers: ON" : "Arm Tracking";
                 string ctrlStr = $"R:{_rightQuality} L:{_leftQuality}";
-                _headerText.text = $"PIMAX + D455C v7.2  |  {fStr}  |  {ctrlStr}";
+                _headerText.text = $"PIMAX + D455C v7.3  |  {fStr}  |  {ctrlStr}";
             }
             if (_statusText != null && controller != null)
             {
+                string latLine = receiver != null
+                    ? $" | Py:{receiver.pythonPipelineLatencyMs:F0}ms Filt:{controller.EstimatedFilterDelayMs:F0}ms Lead:{(controller.lowLatencyTurboMode ? receiver.turboVelocityLeadMs : 0f):F0}ms ({receiver.udpPacketRateHz:F0}Hz)"
+                    : "";
                 string hint = !string.IsNullOrEmpty(_ctrlPingStatusMsg)
                     ? _ctrlPingStatusMsg
                     : (_anyControllerTracked
-                        ? "Controller: [A/X] Menu | [B/Y] Mesh | [Grip] Arm | [Grip+Trig] Quick Match"
-                        : "Hold controller in HMD view OR Hold Gaze 3s to Click!");
+                        ? $"[A/X] Menu | [B/Y] Mesh | [Grip+Trig] Quick Match{latLine}"
+                        : $"Hold controller in HMD view OR Hold Gaze 3s{latLine}");
                 _statusText.text = $"{controller.CalibrationStatusMessage}\n{hint}";
             }
 
@@ -1879,86 +1882,98 @@ namespace PsychophysicsVR.Tracking
             backdrop.name = "DashboardBackdrop";
             Destroy(backdrop.GetComponent<Collider>());
             backdrop.transform.SetParent(_boardRoot.transform, false);
-            backdrop.transform.localScale = new Vector3(0.58f, 0.54f, 0.008f);
+            backdrop.transform.localScale = new Vector3(0.58f, 0.60f, 0.008f);
             InitUnlitMaterial(backdrop, new Color(0.08f, 0.11f, 0.16f));
 
-            _headerText = CreateWorldText(_boardRoot.transform, "HeaderText", new Vector3(0f, 0.240f, -0.008f), 40, Color.cyan);
-            _statusText = CreateWorldText(_boardRoot.transform, "StatusText", new Vector3(0f, 0.192f, -0.008f), 28, new Color(0.85f, 0.92f, 1.0f));
+            _headerText = CreateWorldText(_boardRoot.transform, "HeaderText", new Vector3(0f, 0.268f, -0.008f), 40, Color.cyan);
+            _statusText = CreateWorldText(_boardRoot.transform, "StatusText", new Vector3(0f, 0.220f, -0.008f), 26, new Color(0.85f, 0.92f, 1.0f));
 
-            CreateVRButton(new Vector3(0.0f, 0.130f, -0.010f), new Vector2(0.54f, 0.048f),
+            CreateVRButton(new Vector3(0.0f, 0.158f, -0.010f), new Vector2(0.54f, 0.048f),
                 new Color(0.14f, 0.62f, 0.42f), () => "5-STOP 6-DOF EXTRINSIC CALIBRATION",
                 () => StartGuidedPathCalibrationPrompt());
 
-            CreateVRButton(new Vector3(-0.14f, 0.074f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(-0.14f, 0.102f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.12f, 0.48f, 0.72f), () => "Quick Camera Snap (C)",
                 () => controller?.PerformOneClickCalibration());
 
-            CreateVRButton(new Vector3(0.14f, 0.074f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(0.14f, 0.102f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.16f, 0.52f, 0.56f), () => "Quick Match Ctrl (Grip+Trig)",
                 () => TryCalibrateWithActiveController());
 
-            CreateVRButton(new Vector3(-0.14f, 0.018f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(-0.14f, 0.046f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.22f, 0.44f, 0.56f),
                 () => $"Auto-Align: {(receiver != null && receiver.continuousAutoCalibration ? "ON" : "OFF")}",
                 () => controller?.ToggleContinuousAutoCalibration());
 
-            CreateVRButton(new Vector3(0.14f, 0.018f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(0.14f, 0.046f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.42f, 0.32f, 0.62f),
                 () => $"Task: {(controller != null ? controller.experimentPreset.ToString() : "General")}",
                 () => controller?.CycleExperimentPreset());
 
-            CreateVRButton(new Vector3(-0.14f, -0.038f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(-0.14f, -0.010f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.62f, 0.48f, 0.14f),
                 () => $"Arm: {(controller != null ? controller.activeArmMode.ToString() : "Right")}",
                 () => controller?.CycleArmMode());
 
-            CreateVRButton(new Vector3(0.14f, -0.038f, -0.010f), new Vector2(0.26f, 0.044f),
+            CreateVRButton(new Vector3(0.14f, -0.010f, -0.010f), new Vector2(0.26f, 0.044f),
                 new Color(0.20f, 0.54f, 0.36f),
                 () => $"Mesh: {(controller != null ? controller.handVisualStyle.ToString() : "Microsoft")}",
                 () => controller?.CycleVisualStyle());
 
-            CreateVRButton(new Vector3(-0.20f, -0.094f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(-0.20f, -0.066f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "PD -",
                 () => { if (controller != null) controller.pdNaturalFrequencyHz = Mathf.Max(1.5f, controller.pdNaturalFrequencyHz - 0.5f); });
 
-            CreateVRButton(new Vector3(0.0f, -0.094f, -0.010f), new Vector2(0.24f, 0.040f),
+            CreateVRButton(new Vector3(0.0f, -0.066f, -0.010f), new Vector2(0.24f, 0.040f),
                 new Color(0.16f, 0.20f, 0.28f),
-                () => $"PD Smooth: {(controller != null ? controller.pdNaturalFrequencyHz : 4.8f):F1} Hz", null);
+                () => controller != null && controller.lowLatencyTurboMode
+                    ? $"Turbo PD: {controller.CurrentEffectivePdFreqHz:F1} Hz"
+                    : $"PD Smooth: {(controller != null ? controller.pdNaturalFrequencyHz : 4.8f):F1} Hz", null);
 
-            CreateVRButton(new Vector3(0.20f, -0.094f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(0.20f, -0.066f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "PD +",
-                () => { if (controller != null) controller.pdNaturalFrequencyHz = Mathf.Min(12.0f, controller.pdNaturalFrequencyHz + 0.5f); });
+                () => { if (controller != null) controller.pdNaturalFrequencyHz = Mathf.Min(22.0f, controller.pdNaturalFrequencyHz + 0.5f); });
 
-            CreateVRButton(new Vector3(-0.20f, -0.144f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(-0.20f, -0.116f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "Gain -",
                 () => { if (controller != null) controller.movementGain = Mathf.Max(0.2f, controller.movementGain - 0.1f); });
 
-            CreateVRButton(new Vector3(0.0f, -0.144f, -0.010f), new Vector2(0.24f, 0.040f),
+            CreateVRButton(new Vector3(0.0f, -0.116f, -0.010f), new Vector2(0.24f, 0.040f),
                 new Color(0.16f, 0.20f, 0.28f),
                 () => $"Force Gain: {(controller != null ? controller.movementGain : 1.0f):F2}x", null);
 
-            CreateVRButton(new Vector3(0.20f, -0.144f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(0.20f, -0.116f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "Gain +",
                 () => { if (controller != null) controller.movementGain = Mathf.Min(2.5f, controller.movementGain + 0.1f); });
 
-            CreateVRButton(new Vector3(-0.20f, -0.194f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(-0.20f, -0.166f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "Sh.Y -",
                 () => { if (controller != null) controller.shoulderOffsetFromHead.y = Mathf.Max(-0.35f, controller.shoulderOffsetFromHead.y - 0.02f); });
 
-            CreateVRButton(new Vector3(0.0f, -0.194f, -0.010f), new Vector2(0.24f, 0.040f),
+            CreateVRButton(new Vector3(0.0f, -0.166f, -0.010f), new Vector2(0.24f, 0.040f),
                 new Color(0.18f, 0.44f, 0.28f),
                 () => "Save Session",
                 () => controller?.SavePersistentSettings());
 
-            CreateVRButton(new Vector3(0.20f, -0.194f, -0.010f), new Vector2(0.12f, 0.040f),
+            CreateVRButton(new Vector3(0.20f, -0.166f, -0.010f), new Vector2(0.12f, 0.040f),
                 new Color(0.25f, 0.30f, 0.40f), () => "Sh.Y +",
                 () => { if (controller != null) controller.shoulderOffsetFromHead.y = Mathf.Min(0.05f, controller.shoulderOffsetFromHead.y + 0.02f); });
 
-            CreateVRButton(new Vector3(-0.14f, -0.240f, -0.010f), new Vector2(0.26f, 0.036f),
+            CreateVRButton(new Vector3(-0.14f, -0.216f, -0.010f), new Vector2(0.26f, 0.040f),
+                new Color(0.10f, 0.56f, 0.58f),
+                () => $"Turbo: {(controller != null && controller.lowLatencyTurboMode ? "ON (Fast)" : "OFF (Smooth)")}",
+                () => controller?.ToggleLowLatencyTurboMode());
+
+            CreateVRButton(new Vector3(0.14f, -0.216f, -0.010f), new Vector2(0.26f, 0.040f),
+                new Color(0.18f, 0.42f, 0.62f),
+                () => $"Lead: {(receiver != null ? receiver.turboVelocityLeadMs : 30f):F0}ms (+Step)",
+                () => controller?.CycleTurboLeadMs());
+
+            CreateVRButton(new Vector3(-0.14f, -0.264f, -0.010f), new Vector2(0.26f, 0.036f),
                 new Color(0.68f, 0.36f, 0.10f), () => "Ping / Poll Controllers",
                 () => ForceCallControllerPosition());
 
-            CreateVRButton(new Vector3(0.14f, -0.240f, -0.010f), new Vector2(0.26f, 0.036f),
+            CreateVRButton(new Vector3(0.14f, -0.264f, -0.010f), new Vector2(0.26f, 0.036f),
                 new Color(0.55f, 0.22f, 0.22f), () => "Hide Menu (A/X, Tab)",
                 () => ToggleVRDashboard());
 

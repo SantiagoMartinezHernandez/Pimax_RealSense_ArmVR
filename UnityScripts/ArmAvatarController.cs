@@ -95,9 +95,26 @@ namespace PsychophysicsVR.Tracking
         public float prototypeForearmLength = 0.25f;
         public float handSizeScale = 1.05f;
 
-        [Tooltip("Critically Damped Second-Order PD Controller natural frequency (Hz). Lower = silkier smooth, Higher = faster snap (4.8 Hz recommended).")]
-        [Range(1.5f, 12.0f)]
+        [Tooltip("Critically Damped Second-Order PD Controller natural frequency (Hz). Lower = silkier smooth, Higher = faster snap (4.8 Hz in Smooth mode).")]
+        [Range(1.5f, 22.0f)]
         public float pdNaturalFrequencyHz = 4.8f;
+
+        [Header("v7.3 Low-Latency Turbo Mode")]
+        public bool lowLatencyTurboMode = true;
+
+        [Tooltip("Adaptive PD resting frequency (Hz) when hand is stationary (zero jitter).")]
+        [Range(4.0f, 12.0f)]
+        public float turboIdlePdFreqHz = 6.5f;
+
+        [Tooltip("Adaptive PD peak frequency (Hz) during rapid arm swings (~16 ms phase delay at 20 Hz).")]
+        [Range(10.0f, 30.0f)]
+        public float turboMaxPdFreqHz = 20.0f;
+
+        [Tooltip("Bypass the redundant second cascaded bone-rotation PD spring in Turbo mode (saves ~49 ms rotational lag).")]
+        public bool turboBypassBoneRotPD = true;
+
+        public float CurrentEffectivePdFreqHz { get; private set; } = 6.5f;
+        public float EstimatedFilterDelayMs { get; private set; } = 30f;
 
         [Header("Persistent Calibration & Desktop HUD")]
         public bool autoLoadSavedCalibration = true;
@@ -129,6 +146,7 @@ namespace PsychophysicsVR.Tracking
         private ProceduralArmRig _rightArmRig;
         private ProceduralArmRig _leftArmRig;
         private int _lastSyncedPythonArmMode = -1;
+        private float _lastArmPoseUpdateTime = -1f;
         public string CalibrationStatusMessage { get; private set; } = "Auto-Align Active! Use VR Controller [A/X] for In-Headset Menu.";
         private float _calibrationFlashTimer = 0f;
 
@@ -236,6 +254,7 @@ namespace PsychophysicsVR.Tracking
             if (receiver != null)
             {
                 receiver.avatarTargetTotalArmLength = prototypeUpperArmLength + prototypeForearmLength;
+                receiver.lowLatencyTurboMode = lowLatencyTurboMode;
             }
 
             if (autoLoadSavedCalibration)
@@ -276,10 +295,18 @@ namespace PsychophysicsVR.Tracking
             }
         }
 
+        private void OnEnable()
+        {
+            Application.onBeforeRender += OnBeforeRenderUpdateArms;
+        }
+
         private void Update()
         {
             if (_calibrationFlashTimer > 0f)
                 _calibrationFlashTimer -= Time.unscaledDeltaTime;
+
+            if (receiver != null)
+                receiver.lowLatencyTurboMode = lowLatencyTurboMode;
 
             UpdateShoulderAnchorsFromHeadset();
 
@@ -313,6 +340,39 @@ namespace PsychophysicsVR.Tracking
             {
                 CycleVisualStyle();
             }
+
+            if (WasKeyPressedThisFrame(KeyCode.T))
+            {
+                ToggleLowLatencyTurboMode();
+            }
+        }
+
+        public void ToggleLowLatencyTurboMode()
+        {
+            lowLatencyTurboMode = !lowLatencyTurboMode;
+            if (receiver != null)
+                receiver.lowLatencyTurboMode = lowLatencyTurboMode;
+            SavePersistentSettings();
+            CalibrationStatusMessage = lowLatencyTurboMode
+                ? $"Turbo Mode: ON (Adaptive {turboIdlePdFreqHz:F1}-{turboMaxPdFreqHz:F0}Hz + {receiver?.turboVelocityLeadMs ?? 30f:F0}ms Lead)"
+                : $"Turbo Mode: OFF (Standard Smooth {pdNaturalFrequencyHz:F1}Hz PD)";
+        }
+
+        public void CycleTurboLeadMs()
+        {
+            if (receiver == null) return;
+            float cur = receiver.turboVelocityLeadMs;
+            float next;
+            if (cur < 10f) next = 15f;
+            else if (cur < 22f) next = 25f;
+            else if (cur < 28f) next = 30f;
+            else if (cur < 38f) next = 40f;
+            else if (cur < 48f) next = 50f;
+            else next = 0f;
+
+            receiver.turboVelocityLeadMs = next;
+            SavePersistentSettings();
+            CalibrationStatusMessage = $"Velocity Lead Prediction: {next:F0} ms";
         }
 
         public void CycleArmMode()
@@ -404,6 +464,7 @@ namespace PsychophysicsVR.Tracking
                 if (legacyKey == KeyCode.Space && Keyboard.current.spaceKey.wasPressedThisFrame) return true;
                 if (legacyKey == KeyCode.R && Keyboard.current.rKey.wasPressedThisFrame) return true;
                 if (legacyKey == KeyCode.M && Keyboard.current.mKey.wasPressedThisFrame) return true;
+                if (legacyKey == KeyCode.T && Keyboard.current.tKey.wasPressedThisFrame) return true;
             }
 #endif
 #if ENABLE_LEGACY_INPUT_MANAGER
@@ -635,6 +696,8 @@ namespace PsychophysicsVR.Tracking
             PlayerPrefs.SetInt(PrefPrefix + "ExpPreset", (int)experimentPreset);
             PlayerPrefs.SetInt(PrefPrefix + "ArmMode", (int)activeArmMode);
             PlayerPrefs.SetInt(PrefPrefix + "VisualStyle", (int)handVisualStyle);
+            PlayerPrefs.SetInt(PrefPrefix + "TurboMode_v73", lowLatencyTurboMode ? 1 : 0);
+            PlayerPrefs.SetFloat(PrefPrefix + "TurboLeadMs_v73", receiver.turboVelocityLeadMs);
 
             if (machineHandleOrigin != null)
             {
@@ -694,6 +757,9 @@ namespace PsychophysicsVR.Tracking
             experimentPreset = (ExperimentPreset)PlayerPrefs.GetInt(PrefPrefix + "ExpPreset", (int)experimentPreset);
             activeArmMode = (ActiveArmMode)PlayerPrefs.GetInt(PrefPrefix + "ArmMode", (int)activeArmMode);
             handVisualStyle = (HandVisualStyle)PlayerPrefs.GetInt(PrefPrefix + "VisualStyle", (int)handVisualStyle);
+            lowLatencyTurboMode = PlayerPrefs.GetInt(PrefPrefix + "TurboMode_v73", 1) == 1;
+            receiver.lowLatencyTurboMode = lowLatencyTurboMode;
+            receiver.turboVelocityLeadMs = PlayerPrefs.GetFloat(PrefPrefix + "TurboLeadMs_v73", 30f);
 
             if (PlayerPrefs.GetInt(PrefPrefix + "HasHandle", 0) == 1 && experimentPreset == ExperimentPreset.StrengthMachineTask)
             {
@@ -715,6 +781,10 @@ namespace PsychophysicsVR.Tracking
             hasIndependentLeftShoulder = false;
             leftShoulderIndependentOffset = new Vector3(-0.18f, -0.15f, 0.00f);
             pdNaturalFrequencyHz = 4.8f;
+            lowLatencyTurboMode = true;
+            turboIdlePdFreqHz = 6.5f;
+            turboMaxPdFreqHz = 20.0f;
+            turboBypassBoneRotPD = true;
             prototypeUpperArmLength = 0.28f;
             prototypeForearmLength = 0.25f;
             movementGain = 1.0f;
@@ -733,6 +803,8 @@ namespace PsychophysicsVR.Tracking
                 receiver.cameraPitchOffsetDeg = 0f;
                 receiver.cameraRollOffsetDeg = 0f;
                 receiver.kalmanProcessNoiseVel = 2.8f;
+                receiver.lowLatencyTurboMode = true;
+                receiver.turboVelocityLeadMs = 30f;
                 receiver.continuousAutoCalibration = true;
                 receiver.ResetAutoCalibrationLock();
             }
@@ -958,6 +1030,7 @@ namespace PsychophysicsVR.Tracking
 
         private void OnDisable()
         {
+            Application.onBeforeRender -= OnBeforeRenderUpdateArms;
             if (Application.isPlaying)
             {
                 SavePersistentSettings();
@@ -966,8 +1039,34 @@ namespace PsychophysicsVR.Tracking
 
         private void LateUpdate()
         {
-            UpdateShoulderAnchorsFromHeadset();
+            float now = Time.unscaledTime;
+            float dt = _lastArmPoseUpdateTime < 0f
+                ? Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f)
+                : Mathf.Clamp(now - _lastArmPoseUpdateTime, 0.0005f, 0.05f);
+            _lastArmPoseUpdateTime = now;
 
+            UpdateShoulderAnchorsFromHeadset();
+            UpdateActiveArmRigs(dt, allowDelayQueue: true);
+        }
+
+        private void OnBeforeRenderUpdateArms()
+        {
+            if (!Application.isPlaying || !lowLatencyTurboMode || receiver == null || artificialDelayMs > 0.001f)
+                return;
+
+            bool updated = receiver.RefreshForBeforeRender();
+            float now = Time.unscaledTime;
+            float dt = _lastArmPoseUpdateTime < 0f ? 0f : (now - _lastArmPoseUpdateTime);
+            if (!updated && dt < 0.002f)
+                return;
+
+            _lastArmPoseUpdateTime = now;
+            UpdateShoulderAnchorsFromHeadset();
+            UpdateActiveArmRigs(Mathf.Clamp(dt, 0.0005f, 0.03f), allowDelayQueue: false);
+        }
+
+        private void UpdateActiveArmRigs(float dt, bool allowDelayQueue)
+        {
             if (activeArmMode == ActiveArmMode.RightArmOnly || activeArmMode == ActiveArmMode.BothArms)
             {
                 UpdateSingleArmRig(
@@ -979,7 +1078,9 @@ namespace PsychophysicsVR.Tracking
                     receiver != null ? receiver.IndexPos : Vector3.zero,
                     receiver != null ? receiver.PinkyPos : Vector3.zero,
                     receiver != null && receiver.handFingersTracked,
-                    receiver != null ? receiver.HandLandmarksWorld : null
+                    receiver != null ? receiver.HandLandmarksWorld : null,
+                    dt,
+                    allowDelayQueue
                 );
             }
 
@@ -994,7 +1095,9 @@ namespace PsychophysicsVR.Tracking
                     receiver != null ? receiver.LeftIndexPos : Vector3.zero,
                     receiver != null ? receiver.LeftPinkyPos : Vector3.zero,
                     receiver != null && receiver.leftHandFingersTracked,
-                    receiver != null ? receiver.LeftHandLandmarksWorld : null
+                    receiver != null ? receiver.LeftHandLandmarksWorld : null,
+                    dt,
+                    allowDelayQueue
                 );
             }
         }
@@ -1003,7 +1106,7 @@ namespace PsychophysicsVR.Tracking
             ProceduralArmRig rig,
             bool hasTracking,
             Vector3 sIn, Vector3 eIn, Vector3 wIn, Vector3 idxIn, Vector3 pkyIn,
-            bool fingersTracked, Vector3[] handWorldIn)
+            bool fingersTracked, Vector3[] handWorldIn, float dt, bool allowDelayQueue)
         {
             if (rig == null || rig.UpperArmBone == null) return;
 
@@ -1026,27 +1129,40 @@ namespace PsychophysicsVR.Tracking
                 Vector3 restWrist = restElbow + camYaw * new Vector3(-0.06f * sideSign, 0.03f, 0.22f);
                 Vector3 restIndex = restWrist + camYaw * new Vector3(-0.02f * sideSign, 0.02f, 0.08f);
                 Vector3 restPinky = restWrist + camYaw * new Vector3(0.02f * sideSign, -0.02f, 0.08f);
-                SolveCriticallyDampedTrigonometricIK(rig, sPos, restElbow, restWrist, restIndex, restPinky, restWrist);
+                SolveCriticallyDampedTrigonometricIK(rig, sPos, restElbow, restWrist, restIndex, restPinky, restWrist, dt);
                 UpdateArticulatedFingersAndMesh(rig, rig.HandBone.position, false, null);
                 return;
             }
 
-            float now = Time.unscaledTime;
-            rig.DelayQueue.Enqueue(new ProceduralArmRig.DelayedSample
-            {
-                Timestamp = now,
-                Shoulder = sIn,
-                Elbow = eIn,
-                Wrist = wIn,
-                Index = idxIn,
-                Pinky = pkyIn
-            });
-
-            ProceduralArmRig.DelayedSample sample = GetDelayedSample(rig, now, artificialDelayMs * 0.001f);
-
             Vector3 targetShoulder = rig.UpperArmBone.position;
-            Vector3 targetElbow = sample.Elbow;
-            Vector3 targetWrist = sample.Wrist;
+            Vector3 targetElbow = eIn;
+            Vector3 targetWrist = wIn;
+            Vector3 targetIndex = idxIn;
+            Vector3 targetPinky = pkyIn;
+
+            if (allowDelayQueue && artificialDelayMs > 0.001f)
+            {
+                float now = Time.unscaledTime;
+                rig.DelayQueue.Enqueue(new ProceduralArmRig.DelayedSample
+                {
+                    Timestamp = now,
+                    Shoulder = sIn,
+                    Elbow = eIn,
+                    Wrist = wIn,
+                    Index = idxIn,
+                    Pinky = pkyIn
+                });
+
+                ProceduralArmRig.DelayedSample sample = GetDelayedSample(rig, now, artificialDelayMs * 0.001f);
+                targetElbow = sample.Elbow;
+                targetWrist = sample.Wrist;
+                targetIndex = sample.Index;
+                targetPinky = sample.Pinky;
+            }
+            else if (rig.DelayQueue.Count > 0)
+            {
+                rig.DelayQueue.Clear();
+            }
 
             // 1. Movement Gain Perturbation (uses CalibratedHandleOrigin in StrengthMachineTask, or Shoulder in GeneralFreeMovement)
             Vector3 gainPivot = (experimentPreset == ExperimentPreset.StrengthMachineTask && machineHandleOrigin != null)
@@ -1066,7 +1182,7 @@ namespace PsychophysicsVR.Tracking
                     rig.DragInitialized = true;
                 }
                 float speed = 1f / (1f + pseudoHapticDrag);
-                rig.DraggedWristPos = Vector3.Lerp(rig.DraggedWristPos, targetWrist, Mathf.Clamp01(Time.deltaTime * 60f * speed));
+                rig.DraggedWristPos = Vector3.Lerp(rig.DraggedWristPos, targetWrist, Mathf.Clamp01(dt * 60f * speed));
                 targetWrist = rig.DraggedWristPos;
             }
             else
@@ -1084,7 +1200,7 @@ namespace PsychophysicsVR.Tracking
             }
 
             // 4. Solve CDSO PD Controlled Trigonometric IK with Smooth Sigmoid Anatomical Constraints
-            SolveCriticallyDampedTrigonometricIK(rig, targetShoulder, targetElbow, targetWrist, sample.Index, sample.Pinky, wIn);
+            SolveCriticallyDampedTrigonometricIK(rig, targetShoulder, targetElbow, targetWrist, targetIndex, targetPinky, wIn, dt);
 
             // 5. Update 21-Finger Hand & Continuous 3D Skinned Mesh
             UpdateArticulatedFingersAndMesh(rig, rig.HandBone.position, fingersTracked, handWorldIn);
@@ -1118,14 +1234,35 @@ namespace PsychophysicsVR.Tracking
         private void SolveCriticallyDampedTrigonometricIK(
             ProceduralArmRig rig,
             Vector3 shoulderPos, Vector3 elbowHint, Vector3 wristTarget,
-            Vector3 indexPos, Vector3 pinkyPos, Vector3 rawWristForHandRot)
+            Vector3 indexPos, Vector3 pinkyPos, Vector3 rawWristForHandRot, float dt)
         {
             float a = prototypeUpperArmLength;
             float b = prototypeForearmLength;
             float maxReach = (a + b) - 0.008f;
             float minReach = Mathf.Abs(a - b) + 0.03f;
             float sideSign = rig.IsRight ? 1f : -1f;
-            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
+            dt = Mathf.Clamp(dt, 0.0005f, 0.05f);
+
+            float recvSpeed = receiver != null
+                ? (rig.IsRight ? receiver.rightWristSpeedMps : receiver.leftWristSpeedMps)
+                : 0f;
+            float wristSpeed = Mathf.Max(recvSpeed, rig.WristSpring.Velocity.magnitude);
+            float effFreq;
+            if (lowLatencyTurboMode)
+            {
+                float speedBlend = Mathf.SmoothStep(0.06f, 0.85f, wristSpeed);
+                effFreq = Mathf.Lerp(turboIdlePdFreqHz, turboMaxPdFreqHz, speedBlend);
+                CurrentEffectivePdFreqHz = effFreq;
+                EstimatedFilterDelayMs = turboBypassBoneRotPD
+                    ? (1000f / (Mathf.PI * Mathf.Max(1f, effFreq)))
+                    : (1000f / (Mathf.PI * Mathf.Max(1f, effFreq))) + (1000f / (Mathf.PI * Mathf.Max(1f, effFreq * 1.35f)));
+            }
+            else
+            {
+                effFreq = pdNaturalFrequencyHz;
+                CurrentEffectivePdFreqHz = effFreq;
+                EstimatedFilterDelayMs = (1000f / (Mathf.PI * Mathf.Max(1f, effFreq))) + (1000f / (Mathf.PI * Mathf.Max(1f, effFreq * 1.35f)));
+            }
 
             Quaternion headYaw = _vrCamera != null ? Quaternion.Euler(0f, _vrCamera.transform.eulerAngles.y, 0f) : Quaternion.identity;
             Quaternion torsoYaw = headYaw;
@@ -1162,7 +1299,7 @@ namespace PsychophysicsVR.Tracking
                 rig.WristSpring.Snap(boundedWristTarget);
                 rig.PoseInitialized = true;
             }
-            Vector3 smoothedWrist = rig.WristSpring.Step(boundedWristTarget, dt, pdNaturalFrequencyHz);
+            Vector3 smoothedWrist = rig.WristSpring.Step(boundedWristTarget, dt, effFreq);
 
             Vector3 toWrist = smoothedWrist - shoulderPos;
             float c = Mathf.Clamp(toWrist.magnitude, minReach, maxReach);
@@ -1209,7 +1346,7 @@ namespace PsychophysicsVR.Tracking
             }
 
             // CDSO PD Spring on Elbow Swivel Direction
-            Vector3 springPerp = rig.ElbowPerpSpring.Step(targetElbowPerp, dt, pdNaturalFrequencyHz * 0.85f);
+            Vector3 springPerp = rig.ElbowPerpSpring.Step(targetElbowPerp, dt, effFreq * (lowLatencyTurboMode ? 0.90f : 0.85f));
             springPerp -= Vector3.Dot(springPerp, dirToWrist) * dirToWrist;
             if (springPerp.sqrMagnitude < 0.001f)
                 springPerp = polePerp;
@@ -1234,7 +1371,7 @@ namespace PsychophysicsVR.Tracking
             {
                 targetHandFwd = Vector3.RotateTowards(ikForearmDir, targetHandFwd, 70f * Mathf.Deg2Rad, 0f).normalized;
             }
-            Vector3 smoothedHandFwd = rig.HandFwdSpring.Step(targetHandFwd, dt, pdNaturalFrequencyHz * 1.4f).normalized;
+            Vector3 smoothedHandFwd = rig.HandFwdSpring.Step(targetHandFwd, dt, effFreq * 1.35f).normalized;
             if (smoothedHandFwd.sqrMagnitude < 0.001f) smoothedHandFwd = ikForearmDir;
 
             Vector3 acrossKnuckles = rig.IsRight ? (indexPos - pinkyPos) : (pinkyPos - indexPos);
@@ -1242,21 +1379,33 @@ namespace PsychophysicsVR.Tracking
                 ? Vector3.Cross(smoothedHandFwd, acrossKnuckles.normalized)
                 : bendPlaneNormal;
             if (rawPalmNorm.sqrMagnitude < 0.001f) rawPalmNorm = bendPlaneNormal;
-            Vector3 smoothedPalmNorm = rig.PalmNormSpring.Step(rawPalmNorm.normalized, dt, pdNaturalFrequencyHz * 1.4f).normalized;
+            Vector3 smoothedPalmNorm = rig.PalmNormSpring.Step(rawPalmNorm.normalized, dt, effFreq * 1.35f).normalized;
             if (smoothedPalmNorm.sqrMagnitude < 0.001f) smoothedPalmNorm = bendPlaneNormal;
 
             Quaternion targetHandRot = AlignBoneAxes(smoothedHandFwd, smoothedPalmNorm) * rig.CalibratedHandRotOffset;
 
-            // --- 6. Drive Bone Rotations via Critically Damped Quaternion PD Controllers ---
-            float rotFreq = pdNaturalFrequencyHz * 1.35f;
+            // --- 6. Drive Bone Rotations (Direct in Turbo Mode to eliminate 49 ms cascaded PD lag) ---
             rig.UpperArmBone.position = shoulderPos;
-            rig.UpperArmBone.rotation = rig.UpperArmRotPD.Step(targetUpperRot, dt, rotFreq);
-
             rig.ForearmBone.position = ikElbowPos;
-            rig.ForearmBone.rotation = rig.ForearmRotPD.Step(targetForeRot, dt, rotFreq);
-
             rig.HandBone.position = ikElbowPos + ikForearmDir * b;
-            rig.HandBone.rotation = rig.HandRotPD.Step(targetHandRot, dt, rotFreq);
+
+            if (lowLatencyTurboMode && turboBypassBoneRotPD)
+            {
+                rig.UpperArmBone.rotation = targetUpperRot;
+                rig.ForearmBone.rotation = targetForeRot;
+                rig.HandBone.rotation = targetHandRot;
+
+                rig.UpperArmRotPD.Snap(targetUpperRot);
+                rig.ForearmRotPD.Snap(targetForeRot);
+                rig.HandRotPD.Snap(targetHandRot);
+            }
+            else
+            {
+                float rotFreq = effFreq * 1.35f;
+                rig.UpperArmBone.rotation = rig.UpperArmRotPD.Step(targetUpperRot, dt, rotFreq);
+                rig.ForearmBone.rotation = rig.ForearmRotPD.Step(targetForeRot, dt, rotFreq);
+                rig.HandBone.rotation = rig.HandRotPD.Step(targetHandRot, dt, rotFreq);
+            }
         }
 
         private void UpdateArticulatedFingersAndMesh(
@@ -1494,7 +1643,7 @@ namespace PsychophysicsVR.Tracking
             GUIStyle labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 13, richText = true };
             GUIStyle btnStyle = new GUIStyle(GUI.skin.button) { fontSize = 13, fontStyle = FontStyle.Bold };
 
-            GUILayout.BeginArea(new Rect(12, 12, 540, 470), boxStyle);
+            GUILayout.BeginArea(new Rect(12, 12, 550, 535), boxStyle);
 
             bool fingersOk = (activeArmMode == ActiveArmMode.LeftArmOnly) ? receiver.leftHandFingersTracked : receiver.handFingersTracked;
             string fingerBadge = fingersOk
@@ -1505,14 +1654,21 @@ namespace PsychophysicsVR.Tracking
                 : "<color=#CCCCCC><b>MANUAL</b></color>";
 
             VRDashboardAndController vrDash = GetComponent<VRDashboardAndController>();
-            GUILayout.Label($"<b>Pimax + D455C v7.2 (Gravity-Locked Extrinsic + 6-DOF Head & Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
+            GUILayout.Label($"<b>Pimax + D455C v7.3 (Low-Latency Turbo + Extrinsic 6-DOF)</b> | {fingerBadge} | {autoBadge}", labelStyle);
             GUILayout.Label($"Status: <b>{CalibrationStatusMessage}</b>", labelStyle);
+            float pyMs = receiver.pythonPipelineLatencyMs;
+            float filtMs = EstimatedFilterDelayMs;
+            float leadMs = lowLatencyTurboMode ? receiver.turboVelocityLeadMs : 0f;
+            float netMs = Mathf.Max(0f, pyMs + filtMs - leadMs);
+            GUILayout.Label(
+                $"<color=#66EEFF>Latency: Py={pyMs:F0}ms + Filter={filtMs:F0}ms - Lead={leadMs:F0}ms (~{netMs:F0}ms net) | UDP={receiver.udpPacketRateHz:F0}Hz | PD={CurrentEffectivePdFreqHz:F1}Hz</color>",
+                labelStyle);
             if (vrDash != null)
             {
                 string xrColor = vrDash.HmdTracked ? "#66FF88" : "#FF6655";
                 GUILayout.Label($"<color={xrColor}><b>{vrDash.TrackingDiagnosticsLine}</b></color>", labelStyle);
             }
-            GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [Grip/StickClick]=Recenter | [B/Y]=Mesh</color>", labelStyle);
+            GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [Grip/StickClick]=Recenter | [B/Y]=Mesh | [T]=Turbo</color>", labelStyle);
 
             GUILayout.BeginHorizontal();
             GUI.backgroundColor = _calibrationFlashTimer > 0f ? Color.green : new Color(0.15f, 0.85f, 1f);
@@ -1538,6 +1694,11 @@ namespace PsychophysicsVR.Tracking
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
+            GUI.backgroundColor = lowLatencyTurboMode ? new Color(0.20f, 0.92f, 0.88f) : new Color(0.65f, 0.65f, 0.65f);
+            if (GUILayout.Button($"Turbo: {(lowLatencyTurboMode ? "ON (T)" : "OFF (T)")}", btnStyle, GUILayout.Height(30)))
+            {
+                ToggleLowLatencyTurboMode();
+            }
             GUI.backgroundColor = new Color(0.95f, 0.78f, 0.25f);
             if (GUILayout.Button($"Arm: {activeArmMode} (R)", btnStyle, GUILayout.Height(30)))
             {
@@ -1558,11 +1719,14 @@ namespace PsychophysicsVR.Tracking
             GUI.backgroundColor = Color.white;
 
             GUILayout.Space(4);
-            GUILayout.Label($"<b>PD Controller Freq: {pdNaturalFrequencyHz:F1} Hz</b> | <b>Kalman Vel Noise: {receiver.kalmanProcessNoiseVel:F1}</b>", labelStyle);
+            GUILayout.Label($"<b>PD Freq (Base/Eff): {pdNaturalFrequencyHz:F1}/{CurrentEffectivePdFreqHz:F1} Hz</b> | <b>Velocity Lead: {receiver.turboVelocityLeadMs:F0} ms</b>", labelStyle);
             GUILayout.BeginHorizontal();
-            pdNaturalFrequencyHz = GUILayout.HorizontalSlider(pdNaturalFrequencyHz, 1.5f, 12.0f);
-            receiver.kalmanProcessNoiseVel = GUILayout.HorizontalSlider(receiver.kalmanProcessNoiseVel, 0.3f, 10.0f);
+            pdNaturalFrequencyHz = GUILayout.HorizontalSlider(pdNaturalFrequencyHz, 1.5f, 22.0f);
+            receiver.turboVelocityLeadMs = GUILayout.HorizontalSlider(receiver.turboVelocityLeadMs, 0f, 55f);
             GUILayout.EndHorizontal();
+
+            GUILayout.Label($"<b>Kalman Vel Noise: {receiver.kalmanProcessNoiseVel:F1}</b>", labelStyle);
+            receiver.kalmanProcessNoiseVel = GUILayout.HorizontalSlider(receiver.kalmanProcessNoiseVel, 0.3f, 10.0f);
 
             GUILayout.Label($"<b>Shoulder Height (Y): {shoulderOffsetFromHead.y:F2}m</b> | <b>Width (X): {shoulderOffsetFromHead.x:F2}m</b>", labelStyle);
             GUILayout.BeginHorizontal();

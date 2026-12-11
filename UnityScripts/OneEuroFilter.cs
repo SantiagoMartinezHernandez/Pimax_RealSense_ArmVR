@@ -43,6 +43,7 @@ namespace PsychophysicsVR.Tracking
         public float measurementNoiseBase = 0.00025f;
         public float velocityDampingRate = 3.5f;
         public float huberInnovationRadius = 0.08f;
+        public bool enableAdaptiveTurbo = false;
 
         private KalmanAxis _kx, _ky, _kz;
         public Vector3 Position => new Vector3(_kx.p, _ky.p, _kz.p);
@@ -96,9 +97,19 @@ namespace PsychophysicsVR.Tracking
             float conf = Mathf.Clamp(confidence, 0.1f, 1.0f);
             float r = measurementNoiseBase / (conf * conf);
 
-            // Huber-clamp the 3D innovation vector so a single glitch packet cannot kick the velocity state
             Vector3 innov = z - Position;
             float mag = innov.magnitude;
+
+            // Speed-adaptive Q boost: rapidly open velocity Kalman gain during genuine ballistic accelerations
+            if (enableAdaptiveTurbo && mag > 0.025f && conf > 0.50f)
+            {
+                float boost = Mathf.Clamp01((mag - 0.025f) / 0.08f) * 0.45f;
+                _kx.BoostVelocityUncertainty(boost);
+                _ky.BoostVelocityUncertainty(boost);
+                _kz.BoostVelocityUncertainty(boost);
+            }
+
+            // Huber-clamp the 3D innovation vector so a single glitch packet cannot kick the velocity state
             if (mag > huberInnovationRadius && huberInnovationRadius > 0.0001f)
             {
                 z = Position + innov * (huberInnovationRadius / mag);
@@ -109,10 +120,41 @@ namespace PsychophysicsVR.Tracking
             _kz.Update(z.z, r);
         }
 
+        /// <summary>
+        /// Damped speed-gated kinematic forward lead prediction for low-latency VR tracking.
+        /// Adds zero displacement when the limb is nearly stationary, preserving rock-steady idle hold.
+        /// </summary>
+        public Vector3 PredictLead(float leadSeconds, float maxLeadOffsetMeters = 0.12f)
+        {
+            if (!Initialized || leadSeconds <= 0.0005f) return Position;
+
+            Vector3 vel = Velocity;
+            float speed = vel.magnitude;
+            float gate = Mathf.SmoothStep(0.08f, 0.38f, speed);
+            if (gate <= 0.0001f) return Position;
+
+            float effDt = velocityDampingRate > 0.01f
+                ? (1f - Mathf.Exp(-velocityDampingRate * leadSeconds)) / velocityDampingRate
+                : leadSeconds;
+
+            Vector3 offset = vel * (effDt * gate);
+            float offMag = offset.magnitude;
+            if (offMag > maxLeadOffsetMeters && offMag > 1e-5f)
+            {
+                offset *= (maxLeadOffsetMeters / offMag);
+            }
+            return Position + offset;
+        }
+
         private struct KalmanAxis
         {
             public float p, v;
             public float p00, p01, p11;
+
+            public void BoostVelocityUncertainty(float extraVar)
+            {
+                p11 = Mathf.Min(25f, p11 + extraVar);
+            }
 
             public void Init(float val)
             {

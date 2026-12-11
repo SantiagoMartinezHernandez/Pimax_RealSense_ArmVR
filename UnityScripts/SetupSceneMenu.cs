@@ -38,7 +38,7 @@ namespace PsychophysicsVR.Tracking
                 {
                     GameObject offsetGo = new GameObject("Camera Offset");
                     offsetGo.transform.SetParent(xrOriginGo.transform, false);
-                    offsetGo.transform.localPosition = new Vector3(0f, 1.2f, 0f);
+                    offsetGo.transform.localPosition = Vector3.zero;
                     camOffset = offsetGo.transform;
                 }
                 mainCam.transform.SetParent(camOffset, false);
@@ -47,7 +47,28 @@ namespace PsychophysicsVR.Tracking
             }
 
             mainCam.nearClipPlane = 0.05f;
-            EnsureTrackedPoseDriver(mainCam.gameObject);
+            CleanupAndConfigureHeadTracking(mainCam.gameObject);
+
+            if (GameObject.Find("ReferenceFloor") == null)
+            {
+                GameObject floor = GameObject.CreatePrimitive(PrimitiveType.Plane);
+                floor.name = "ReferenceFloor";
+                UnityEngine.Object.DestroyImmediate(floor.GetComponent<Collider>());
+                floor.transform.position = Vector3.zero;
+                floor.transform.localScale = new Vector3(1.2f, 1f, 1.2f);
+                Renderer floorRend = floor.GetComponent<Renderer>();
+                if (floorRend != null)
+                {
+                    Shader unlit = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+                    if (unlit != null)
+                    {
+                        Material fMat = new Material(unlit) { color = new Color(0.14f, 0.16f, 0.20f) };
+                        if (fMat.HasProperty("_BaseColor"))
+                            fMat.SetColor("_BaseColor", new Color(0.14f, 0.16f, 0.20f));
+                        floorRend.sharedMaterial = fMat;
+                    }
+                }
+            }
 
             GameObject rShoulderGo = GameObject.Find("RightShoulderAnchor") ?? new GameObject("RightShoulderAnchor");
             rShoulderGo.transform.SetParent(mainCam.transform.parent, true);
@@ -79,9 +100,9 @@ namespace PsychophysicsVR.Tracking
             EditorUtility.SetDirty(vrUi);
             EditorSceneManager.MarkSceneDirty(mainCam.gameObject.scene);
 
-            Debug.Log("✅ [Psychophysics VR v7.1] Scene Setup (XR Origin + Head Tracking + Extrinsic Calib) Ready!");
+            Debug.Log("✅ [Psychophysics VR v7.2] Scene Setup (XR Origin + Built-In 6-DOF Head Tracking + ReferenceFloor) Ready!");
             EditorUtility.DisplayDialog(
-                "Psychophysics VR v7.1 Setup Complete!",
+                "Psychophysics VR v7.2 Setup Complete!",
                 "Setup complete! Press Ctrl+S to save your scene, then press Unity's Play (▶) button to start VR tracking.\n\n" +
                 "Ready with:\n" +
                 "• XR Origin -> Camera Offset + Automatic 6-DOF Head Tracking\n" +
@@ -92,46 +113,31 @@ namespace PsychophysicsVR.Tracking
             );
         }
 
-        private static void EnsureTrackedPoseDriver(GameObject camGo)
+        private static void CleanupAndConfigureHeadTracking(GameObject camGo)
         {
             if (camGo == null) return;
+
+#if ENABLE_INPUT_SYSTEM
+            var inputTpds = camGo.GetComponents<UnityEngine.InputSystem.XR.TrackedPoseDriver>();
+            for (int i = 0; i < inputTpds.Length; i++)
+            {
+                var tpd = inputTpds[i];
+                if (tpd == null) continue;
+                bool hasPosBindings = tpd.positionInput.action != null && tpd.positionInput.action.bindings.Count > 0;
+                bool hasRotBindings = tpd.rotationInput.action != null && tpd.rotationInput.action.bindings.Count > 0;
+                if (!hasPosBindings || !hasRotBindings)
+                {
+                    Undo.DestroyObjectImmediate(tpd);
+                    Debug.Log("[Psychophysics VR] Removed unbound InputSystem TrackedPoseDriver so native OpenXR head tracking runs cleanly.");
+                }
+            }
+#endif
+
             foreach (MonoBehaviour mb in camGo.GetComponents<MonoBehaviour>())
             {
                 if (mb != null && mb.GetType().Name.IndexOf("TrackedPoseDriver", StringComparison.OrdinalIgnoreCase) >= 0)
                     return;
             }
-
-            try
-            {
-                Type inputSysTpd = null;
-                Type inputActionType = null;
-                Type inputActionPropType = null;
-                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    if (inputSysTpd == null) inputSysTpd = asm.GetType("UnityEngine.InputSystem.XR.TrackedPoseDriver");
-                    if (inputActionType == null) inputActionType = asm.GetType("UnityEngine.InputSystem.InputAction");
-                    if (inputActionPropType == null) inputActionPropType = asm.GetType("UnityEngine.InputSystem.InputActionProperty");
-                }
-
-                if (inputSysTpd != null && inputActionType != null && inputActionPropType != null)
-                {
-                    Component tpd = Undo.AddComponent(camGo, inputSysTpd);
-                    ConstructorInfo propCtor = inputActionPropType.GetConstructor(new[] { inputActionType });
-                    MethodInfo addBinding = inputActionType.GetMethod("AddBinding", new[] { typeof(string), typeof(string), typeof(string), typeof(string) });
-                    if (propCtor != null && addBinding != null)
-                    {
-                        object posAct = Activator.CreateInstance(inputActionType, "CenterEyePos", null, "<XRHMD>/centerEyePosition", null);
-                        object rotAct = Activator.CreateInstance(inputActionType, "CenterEyeRot", null, "<XRHMD>/centerEyeRotation", null);
-                        PropertyInfo posProp = inputSysTpd.GetProperty("positionInput");
-                        PropertyInfo rotProp = inputSysTpd.GetProperty("rotationInput");
-                        if (posProp != null) posProp.SetValue(tpd, propCtor.Invoke(new[] { posAct }));
-                        if (rotProp != null) rotProp.SetValue(tpd, propCtor.Invoke(new[] { rotAct }));
-                    }
-                    Debug.Log("[Psychophysics VR] Added InputSystem TrackedPoseDriver to Main Camera.");
-                    return;
-                }
-            }
-            catch { }
 
             try
             {

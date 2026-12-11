@@ -1504,8 +1504,14 @@ namespace PsychophysicsVR.Tracking
                 ? (receiver.autoCalibrationLocked ? "<color=#66EEFF><b>AUTO-LOCKED</b></color>" : "<color=#FFEE66><b>AUTO-ALIGNING</b></color>")
                 : "<color=#CCCCCC><b>MANUAL</b></color>";
 
-            GUILayout.Label($"<b>Pimax + D455C v7.1 (Gravity-Locked Extrinsic + 6-DOF Head & Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
+            VRDashboardAndController vrDash = GetComponent<VRDashboardAndController>();
+            GUILayout.Label($"<b>Pimax + D455C v7.2 (Gravity-Locked Extrinsic + 6-DOF Head & Ctrl)</b> | {fingerBadge} | {autoBadge}", labelStyle);
             GUILayout.Label($"Status: <b>{CalibrationStatusMessage}</b>", labelStyle);
+            if (vrDash != null)
+            {
+                string xrColor = vrDash.HmdTracked ? "#66FF88" : "#FF6655";
+                GUILayout.Label($"<color={xrColor}><b>{vrDash.TrackingDiagnosticsLine}</b></color>", labelStyle);
+            }
             GUILayout.Label("<color=#AADDFF>VR Menu [Tab / A / X]: 3s Gaze Hold | [Grip/StickClick]=Recenter | [B/Y]=Mesh</color>", labelStyle);
 
             GUILayout.BeginHorizontal();
@@ -1517,12 +1523,12 @@ namespace PsychophysicsVR.Tracking
             GUI.backgroundColor = new Color(0.25f, 0.95f, 0.55f);
             if (GUILayout.Button("5-Stop Extrinsic Calib", btnStyle, GUILayout.Height(34)))
             {
-                GetComponent<VRDashboardAndController>()?.StartGuidedPathCalibrationPrompt();
+                vrDash?.StartGuidedPathCalibrationPrompt();
             }
             GUI.backgroundColor = new Color(1.0f, 0.58f, 0.18f);
             if (GUILayout.Button("Ping Ctrl", btnStyle, GUILayout.Height(34)))
             {
-                GetComponent<VRDashboardAndController>()?.ForceCallControllerPosition();
+                vrDash?.ForceCallControllerPosition();
             }
             GUI.backgroundColor = receiver.continuousAutoCalibration ? new Color(0.4f, 0.9f, 0.7f) : new Color(0.7f, 0.7f, 0.7f);
             if (GUILayout.Button($"Auto-Align: {(receiver.continuousAutoCalibration ? "ON" : "OFF")}", btnStyle, GUILayout.Height(34)))
